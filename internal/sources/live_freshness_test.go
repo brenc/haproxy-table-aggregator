@@ -43,8 +43,15 @@ const (
 type freshOptions struct {
 	period     time.Duration // zero: lab.DefaultPeriod
 	reloadable bool
-	skew       time.Duration // the aggregator's wall clock minus HAProxy's
-	refresh    time.Duration // sources.Options.OutputRefresh
+	// masterWorker runs the node in master-worker mode, reloaded with
+	// SIGUSR2 (the stock reload, listeners passed over the master's
+	// socket pair); it implies reloadable.
+	masterWorker bool
+	// noSocketTransfer adds -x /dev/null to a master-worker node, so a
+	// stopped (SIGSTOP) old worker cannot hold the reload up.
+	noSocketTransfer bool
+	skew             time.Duration // the aggregator's wall clock minus HAProxy's
+	refresh          time.Duration // sources.Options.OutputRefresh
 }
 
 // fresh is one freshness experiment: a single lab node "a" that dials
@@ -68,6 +75,7 @@ func newFresh(t *testing.T, o freshOptions) *fresh {
 	ln := listen(t)
 	l := labtest.Start(t, lab.Options{
 		Period: o.period, Nodes: []string{"a"}, Reloadable: o.reloadable,
+		MasterWorker: o.masterWorker, NoSocketTransfer: o.noSocketTransfer,
 		Aggregator: &lab.Aggregator{Name: aggPeer, Addr: ln.Addr().String()},
 	})
 	c, err := lab.NewClient(nil)
@@ -720,13 +728,31 @@ func TestLiveFreshnessGeneration(t *testing.T) {
 // marker and output from the old one and keeps the authority the marker
 // granted only until its deadline. A resync with an aggregator that has
 // no lease, and another reload, do not revive it.
+//
+// It runs with both reload styles: a new process started with -sf, and
+// (phase 12) a stock master-worker reload, where the master starts a new
+// worker and soft-stops the old one.
 func TestLiveFreshnessReload(t *testing.T) {
+	for _, mw := range []bool{false, true} {
+		t.Run(reloadStyle(mw), func(t *testing.T) { testFreshnessReload(t, mw) })
+	}
+}
+
+// reloadStyle names a freshness reload subtest.
+func reloadStyle(masterWorker bool) string {
+	if masterWorker {
+		return "master-worker"
+	}
+	return "sf"
+}
+
+func testFreshnessReload(t *testing.T, masterWorker bool) {
 	const lease = output.MaxLeaseLength
-	f := newFresh(t, freshOptions{reloadable: true})
+	f := newFresh(t, freshOptions{reloadable: true, masterWorker: masterWorker})
 	f.publish(overClient, 1500)
 	stop := renewLease(t, f.store)
 	f.waitProbe(overClient, "authority", authoritative(1500))
-	oldPID := f.n.PID()
+	oldPID := f.n.WorkerPID()
 	gen := f.gen()
 	w := f.watch(overClient)
 	time.Sleep(300 * time.Millisecond)
@@ -740,7 +766,7 @@ func TestLiveFreshnessReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	reloaded := time.Now()
-	newPID := f.n.PID()
+	newPID := f.n.WorkerPID()
 	// The old process teaches the new one table by table, with timed
 	// updates: the marker arrives with whatever it has left, not a
 	// restarted lifetime.

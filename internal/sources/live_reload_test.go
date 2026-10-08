@@ -22,7 +22,15 @@ import (
 // The session's periodic refresh re-sends the key under its own
 // generation, so the key regains authority within the refresh interval
 // even when its value never changed.
+//
+// It runs with both reload styles (see TestLiveFreshnessReload).
 func TestLiveFreshnessReloadOverwrite(t *testing.T) {
+	for _, mw := range []bool{false, true} {
+		t.Run(reloadStyle(mw), func(t *testing.T) { testFreshnessReloadOverwrite(t, mw) })
+	}
+}
+
+func testFreshnessReloadOverwrite(t *testing.T, masterWorker bool) {
 	for _, tc := range []struct {
 		name string
 		// resumeAfter is when the old process resumes after it was
@@ -38,12 +46,16 @@ func TestLiveFreshnessReloadOverwrite(t *testing.T) {
 		{"unchanged key", authorityBound + 500*time.Millisecond, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newFresh(t, freshOptions{reloadable: true})
+			// The old worker is stopped across the reload, so a master-worker
+			// node runs without socket transfer (see lab.Options).
+			f := newFresh(t, freshOptions{
+				reloadable: true, masterWorker: masterWorker, noSocketTransfer: masterWorker,
+			})
 			refresh := lab.ExpiryFactor * f.l.Period / 3 // the default
 			f.publish(overClient, 1500)
 			defer renewLease(t, f.store)()
 			f.waitProbe(overClient, "authority", authoritative(1500))
-			oldPID, oldGen := f.n.PID(), f.gen()
+			oldPID, oldGen := f.n.WorkerPID(), f.gen()
 			if err := syscall.Kill(oldPID, syscall.SIGSTOP); err != nil {
 				t.Fatal(err)
 			}
@@ -123,4 +135,54 @@ func TestLiveFreshnessReloadOverwrite(t *testing.T) {
 				regainedAt.Sub(resumedAt).Round(time.Millisecond), refresh, regained)
 		})
 	}
+}
+
+// TestLiveFreshnessReloadBacklog (phase 12) reloads a node, the stock
+// master-worker way, while the aggregator's output to it is backlogged:
+// every byte the aggregator writes is held (a stalled path or slow
+// receiver) while it keeps renewing its lease and changes the value
+// behind the hold. The old worker drops its session at the stop and the
+// new worker's session is held too. Authority must end within the bound
+// after the last marker delivered before the hold, whatever the reload
+// hands over; once the hold is released, it may return only on the
+// values the new session delivered.
+func TestLiveFreshnessReloadBacklog(t *testing.T) {
+	f := newFresh(t, freshOptions{reloadable: true, masterWorker: true})
+	f.publish(overClient, 1500)
+	defer renewLease(t, f.store)()
+	f.waitProbe(overClient, "authority", authoritative(1500))
+	oldPID := f.n.WorkerPID()
+	w := f.watch(overClient)
+	f.ctl.hold()
+	held := time.Now()
+	f.publish(overClient, 50)
+	time.Sleep(300 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := f.n.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := time.Now()
+	time.Sleep(time.Until(held.Add(authorityBound + 800*time.Millisecond)))
+	ds := w.end()
+	checkAuthorityEnds(t, "backlogged output across a reload", ds, held)
+	byPID := map[int64]int{}
+	for _, d := range ds {
+		byPID[d.p.PID]++
+	}
+	w = f.watch(overClient)
+	released := time.Now()
+	f.ctl.release()
+	p := f.waitProbe(overClient, "authority on the new session's value", authoritative(50))
+	back := time.Now()
+	time.Sleep(300 * time.Millisecond)
+	for _, d := range w.end() {
+		if d.p.Aggregate() && (d.p.Rate != 50 || d.p.PID == int64(oldPID)) {
+			t.Errorf("aggregate decision after the release on a stale value or the old worker: %+v", d.p)
+		}
+	}
+	t.Logf("held at %v, reloaded %v later (worker %d -> %d); decisions per PID during the hold %v; after the "+
+		"release authority returned %v later on the new session's value: %+v", held.Format(time.StampMilli),
+		reloaded.Sub(held).Round(time.Millisecond), oldPID, f.n.WorkerPID(), byPID,
+		back.Sub(released).Round(time.Millisecond), p)
 }

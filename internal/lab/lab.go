@@ -78,6 +78,38 @@ type Options struct {
 	// the same addresses after the old one is gone: a cold restart with
 	// empty stick tables. It is implied by Reloadable.
 	Restartable bool
+	// MasterWorker runs every node in HAProxy's master-worker mode (-W,
+	// with a master CLI at Node.MasterSocket), as a service manager
+	// does, so that Node.Reload reloads it the stock way: SIGUSR2 to the
+	// master, which re-executes itself, starts a new worker, and
+	// soft-stops the old one. It implies Reloadable. Node.PID is then
+	// the master's PID and Node.WorkerPID the current worker's.
+	MasterWorker bool
+	// NoSocketTransfer starts a master-worker node with "-x /dev/null",
+	// the documented way to stop a reload's new worker from fetching
+	// the listening sockets from the current one: it binds its own
+	// (inherited descriptors and fresh Unix sockets) instead. A reload
+	// then does not wait on the old worker, which can be stopped
+	// (SIGSTOP) to hold back its handover.
+	NoSocketTransfer bool
+	// SidePeers gives every node a second, unrelated peers section
+	// holding only the node itself (the stock way to keep a table
+	// across reloads), with one table, SideTable, that the lab listener
+	// also tracks. It is never shared with the aggregator; it exists to
+	// expose effects one section's reload handover may have on another.
+	// SideTable is declared before the other tables unless SideLast is
+	// set: on a reload, stock HAProxy hands over only one peers section,
+	// and the section whose table is declared first is the one measured
+	// to survive (docs/plans/12-reload-continuity.md, U1).
+	SidePeers bool
+	// SideLast declares SideTable after every other table (SidePeers).
+	SideLast bool
+	// ShmStatsFile sets HAProxy's shm-stats-file directive (3.4 and
+	// later; 3.2 rejects it) to a file in the lab directory. Besides
+	// counters, it makes every process of a node, old and new workers
+	// alike, read its rate clock from that shared mapping (see
+	// src/stats-file.c).
+	ShmStatsFile bool
 }
 
 // Aggregator describes the aggregator peer the lab nodes are configured
@@ -162,10 +194,19 @@ type Node struct {
 	ConfigPath string
 	// LogPath receives HAProxy's stdout and stderr.
 	LogPath string
+	// MasterSocket is the master CLI socket of a master-worker node
+	// (Options.MasterWorker), or empty.
+	MasterSocket string
 
 	cmd    *exec.Cmd
 	exited chan struct{}
 	proc   *process
+
+	// For a master-worker node: the current worker's PID, and every
+	// worker a reload replaced.
+	worker      int
+	pastWorkers []int
+	noTransfer  bool
 
 	// For Reload: the binary, the lab directory, the listeners kept
 	// open, and the processes a reload replaced, which Close stops too.
@@ -230,9 +271,10 @@ func Start(ctx context.Context, opts Options) (_ *Lab, err error) {
 	if l.Responder, err = StartResponder(); err != nil {
 		return nil, err
 	}
+	reloadable := opts.Reloadable || opts.MasterWorker
 	for _, name := range nodes {
-		n, startErr := l.startNode(ctx, record.HAProxyPath, name, opts.Aggregator, opts.Reloadable,
-			opts.Reloadable || opts.Restartable)
+		n, startErr := l.startNode(ctx, record.HAProxyPath, name, opts, reloadable,
+			reloadable || opts.Restartable)
 		if n != nil {
 			l.Nodes = append(l.Nodes, n)
 		}
@@ -331,8 +373,9 @@ func listenInherited(ctx context.Context, network, address string) (inheritedLis
 	return inheritedListener{addr: ln.Addr().String(), file: f}, nil
 }
 
-func (l *Lab) startNode(ctx context.Context, haproxy, name string, agg *Aggregator, reloadable, keep bool,
+func (l *Lab) startNode(ctx context.Context, haproxy, name string, opts Options, reloadable, keep bool,
 ) (*Node, error) {
+	agg := opts.Aggregator
 	n := &Node{
 		Name:       name,
 		Socket:     filepath.Join(l.Dir, name+".sock"),
@@ -341,7 +384,19 @@ func (l *Lab) startNode(ctx context.Context, haproxy, name string, agg *Aggregat
 		haproxy:    haproxy,
 		dir:        l.Dir,
 	}
-	for _, p := range []string{n.Socket, filepath.Join(l.Dir, name+".peers")} {
+	if opts.MasterWorker {
+		n.MasterSocket = filepath.Join(l.Dir, name+".master")
+		n.noTransfer = opts.NoSocketTransfer
+	}
+	shm := ""
+	if opts.ShmStatsFile {
+		shm = filepath.Join(l.Dir, name+".shm")
+	}
+	sideBind := ""
+	if opts.SidePeers {
+		sideBind = filepath.Join(l.Dir, name+".side")
+	}
+	for _, p := range []string{n.Socket, filepath.Join(l.Dir, name+".peers"), n.MasterSocket, sideBind} {
 		if len(p) > maxSocketPath {
 			return nil, fmt.Errorf("lab: socket path %s exceeds HAProxy's %d-byte limit; use a shorter BaseDir or TMPDIR",
 				p, maxSocketPath)
@@ -441,11 +496,16 @@ func (l *Lab) startNode(ctx context.Context, haproxy, name string, agg *Aggregat
 		DenyHdr:      DenyHeader,
 		LocalRateHdr: LocalRateHeader,
 		AggRateHdr:   AggRateHeader,
+		PIDHdr:       PIDHeader,
+		SideBind:     sideBind,
+		SideLast:     opts.SideLast,
+		SideTable:    SideTable,
+		ShmStats:     shm,
 	})
 	if err != nil {
 		return nil, err
 	}
-	if err := n.spawn(ctx, haproxy, l.Dir, cfg, files); err != nil {
+	if err := n.spawn(ctx, haproxy, l.Dir, cfg, files, n.masterArgs()...); err != nil {
 		if n.cmd == nil {
 			return nil, fmt.Errorf("lab: node %s: %w", name, err)
 		}
@@ -457,11 +517,23 @@ func (l *Lab) startNode(ctx context.Context, haproxy, name string, agg *Aggregat
 // spawn writes cfg to n.ConfigPath, starts haproxy in the foreground with
 // files as inherited descriptors 3, 4, ..., and waits until it answers on
 // n.Socket. If the process started, n owns it even when spawn fails.
-func (n *Node) spawn(ctx context.Context, haproxy, dir string, cfg []byte, files []*os.File) error {
+func (n *Node) spawn(ctx context.Context, haproxy, dir string, cfg []byte, files []*os.File, args ...string) error {
 	if err := os.WriteFile(n.ConfigPath, cfg, 0o600); err != nil {
 		return err
 	}
-	return n.start(ctx, haproxy, dir, files, os.O_TRUNC)
+	return n.start(ctx, haproxy, dir, files, os.O_TRUNC, args...)
+}
+
+// masterArgs returns the extra arguments that start a master-worker
+// node's master with its CLI, or none.
+func (n *Node) masterArgs() []string {
+	if n.MasterSocket == "" {
+		return nil
+	}
+	if n.noTransfer {
+		return []string{"-W", "-S", n.MasterSocket, "-x", "/dev/null"}
+	}
+	return []string{"-W", "-S", n.MasterSocket}
 }
 
 // start starts haproxy on n.ConfigPath with extra arguments, makes it
@@ -499,10 +571,14 @@ func (n *Node) start(ctx context.Context, haproxy, dir string, files []*os.File,
 }
 
 // Reload soft-reloads a node of a Reloadable lab as an init system
-// would: it starts a new HAProxy process on the same configuration and
-// listeners with -sf naming the current one, which stops accepting and,
-// as HAProxy does on every soft reload, connects to the new process's
-// local peer to teach it every shared stick table, then exits. Reload
+// would. A master-worker node (Options.MasterWorker) gets SIGUSR2, the
+// stock reload signal: its master re-executes itself and starts a new
+// worker on the inherited listeners, then soft-stops the old worker.
+// Otherwise Reload starts a new HAProxy process on the same
+// configuration and listeners with -sf naming the current one. Either
+// way the old process stops accepting and, as HAProxy does on every
+// soft reload, connects to the new process's local peer to teach it
+// every shared stick table, then exits once its connections end. Reload
 // returns once the new process answers on the runtime socket; the old
 // one keeps running until it finishes (Close stops it if it has not).
 func (n *Node) Reload(ctx context.Context) error {
@@ -511,6 +587,16 @@ func (n *Node) Reload(ctx context.Context) error {
 	}
 	if n.Exited() {
 		return fmt.Errorf("lab: node %s has exited", n.Name)
+	}
+	if n.MasterSocket != "" {
+		n.pastWorkers = append(n.pastWorkers, n.worker)
+		if err := n.cmd.Process.Signal(syscall.SIGUSR2); err != nil {
+			return fmt.Errorf("lab: reload node %s: %w", n.Name, err)
+		}
+		if err := n.waitReady(ctx); err != nil {
+			return fmt.Errorf("lab: reload node %s: %w\n%s", n.Name, err, n.logTail())
+		}
+		return nil
 	}
 	n.retired = append(n.retired, n.proc)
 	if err := n.start(ctx, n.haproxy, n.dir, n.files, os.O_APPEND, "-sf", strconv.Itoa(n.PID())); err != nil {
@@ -548,8 +634,8 @@ func (n *Node) Restart(ctx context.Context, kill bool) error {
 			return err
 		}
 	}
-	n.retired = nil
-	if err := n.start(ctx, n.haproxy, n.dir, n.files, os.O_APPEND); err != nil {
+	n.retired, n.worker, n.pastWorkers = nil, 0, nil
+	if err := n.start(ctx, n.haproxy, n.dir, n.files, os.O_APPEND, n.masterArgs()...); err != nil {
 		return fmt.Errorf("lab: restart node %s: %w", n.Name, err)
 	}
 	return nil
@@ -569,12 +655,43 @@ func (n *Node) waitReady(ctx context.Context) error {
 		case <-tick.C:
 		}
 		// After a reload the socket path may still reach the old
-		// process for a moment: wait for this one's own PID.
-		reply, err := RuntimeCommand(ctx, n.Socket, "show info")
-		if err == nil && strings.Contains(reply, "\nPid: "+strconv.Itoa(n.PID())+"\n") {
+		// process for a moment: wait for this one's own PID, or for
+		// a master-worker node, for a worker that is neither the
+		// master nor one a reload replaced.
+		// Bound each attempt: a stopped old process (SIGSTOP) still
+		// accepts on the path until the new one replaces it, and would
+		// otherwise hold this attempt for the whole startup timeout.
+		attempt, cancelAttempt := context.WithTimeout(ctx, 500*time.Millisecond)
+		reply, err := RuntimeCommand(attempt, n.Socket, "show info")
+		cancelAttempt()
+		if err != nil {
+			continue
+		}
+		pid := infoPID(reply)
+		if n.MasterSocket == "" {
+			if pid == n.PID() {
+				return nil
+			}
+			continue
+		}
+		if pid != 0 && pid != n.PID() && !slices.Contains(n.pastWorkers, pid) {
+			n.worker = pid
 			return nil
 		}
 	}
+}
+
+// infoPID returns the Pid line of a "show info" reply, or 0.
+func infoPID(reply string) int {
+	for line := range strings.Lines(reply) {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "Pid: "); ok {
+			pid, err := strconv.Atoi(v)
+			if err == nil {
+				return pid
+			}
+		}
+	}
+	return 0
 }
 
 func (n *Node) logTail() string {
@@ -589,12 +706,30 @@ func (n *Node) logTail() string {
 	return string(b)
 }
 
-// PID returns the HAProxy process ID, or 0 if it was never started.
+// PID returns the ID of the HAProxy process the harness started, or 0
+// if it was never started. For a master-worker node that is the master,
+// which a reload re-executes in place, so it keeps its PID.
 func (n *Node) PID() int {
 	if n.cmd == nil || n.cmd.Process == nil {
 		return 0
 	}
 	return n.cmd.Process.Pid
+}
+
+// WorkerPID returns the PID of the process serving traffic: the current
+// worker of a master-worker node, as of the last start or reload, or
+// PID otherwise.
+func (n *Node) WorkerPID() int {
+	if n.MasterSocket == "" {
+		return n.PID()
+	}
+	return n.worker
+}
+
+// PastWorkers returns the PIDs of the workers reloads of a master-worker
+// node replaced, oldest first. Some may still be draining.
+func (n *Node) PastWorkers() []int {
+	return slices.Clone(n.pastWorkers)
 }
 
 // Exited reports whether the process has exited.

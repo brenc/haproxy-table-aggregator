@@ -20,6 +20,18 @@ const maxRuntimeResponse = 1 << 20
 // and returns the complete reply. The socket is used in non-interactive
 // mode, so HAProxy closes the connection after answering.
 func RuntimeCommand(ctx context.Context, socket, command string) (string, error) {
+	return runtimeCommand(ctx, socket, command, false)
+}
+
+// MasterCommand sends one command to a master CLI socket (see
+// Options.MasterWorker) and returns the complete reply. Unlike a worker's
+// runtime socket, the master CLI answers only once the client has
+// finished writing, so the write side is shut down after the command.
+func MasterCommand(ctx context.Context, socket, command string) (string, error) {
+	return runtimeCommand(ctx, socket, command, true)
+}
+
+func runtimeCommand(ctx context.Context, socket, command string, closeWrite bool) (string, error) {
 	if strings.ContainsAny(command, "\r\n;") {
 		return "", fmt.Errorf("runtime command %q: must be a single command", command)
 	}
@@ -38,6 +50,11 @@ func RuntimeCommand(ctx context.Context, socket, command string) (string, error)
 	}
 	if _, err = io.WriteString(conn, command+"\n"); err != nil {
 		return "", fmt.Errorf("runtime command %q: %w", command, err)
+	}
+	if uc, ok := conn.(*net.UnixConn); ok && closeWrite {
+		if err = uc.CloseWrite(); err != nil {
+			return "", fmt.Errorf("runtime command %q: %w", command, err)
+		}
 	}
 	reply, err := io.ReadAll(io.LimitReader(conn, maxRuntimeResponse+1))
 	if err != nil {

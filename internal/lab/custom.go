@@ -25,6 +25,12 @@ type CustomOptions struct {
 	// the admin runtime socket at CustomParams.Socket, which StartCustom
 	// waits on, and bind every listener in CustomParams.Binds.
 	Config func(CustomParams) ([]byte, error)
+	// Reloadable keeps the inherited listeners open so that Node.Reload
+	// can hand them to a new process (see Options.Reloadable).
+	Reloadable bool
+	// MasterWorker runs the process in master-worker mode, as
+	// Options.MasterWorker does. It implies Reloadable.
+	MasterWorker bool
 }
 
 // CustomParams is passed to CustomOptions.Config.
@@ -35,6 +41,9 @@ type CustomParams struct {
 	// Binds are bind addresses ("fd@N"), one per requested listener, in
 	// the same order as Node.Listeners.
 	Binds []string
+	// Dir is the private temporary directory, for Unix sockets such as
+	// a peers bind. Paths must stay within HAProxy's socket path limit.
+	Dir string
 }
 
 // Custom is one owned HAProxy process running a caller-supplied
@@ -98,18 +107,28 @@ func StartCustom(ctx context.Context, opts CustomOptions) (_ *Custom, err error)
 		Socket:     filepath.Join(dir, name+".sock"),
 		ConfigPath: filepath.Join(dir, name+".cfg"),
 		LogPath:    filepath.Join(dir, name+".log"),
+		haproxy:    record.HAProxyPath,
+		dir:        dir,
 	}
-	if len(n.Socket) > maxSocketPath {
+	if opts.MasterWorker {
+		n.MasterSocket = filepath.Join(dir, name+".master")
+	}
+	if len(n.Socket) > maxSocketPath || len(n.MasterSocket) > maxSocketPath {
 		return nil, fmt.Errorf("lab: runtime socket path %s exceeds HAProxy's %d-byte limit; use a shorter BaseDir or TMPDIR",
 			n.Socket, maxSocketPath)
 	}
 	var files []*os.File
 	defer func() {
+		if opts.Reloadable || opts.MasterWorker {
+			// Non-nil even without listeners: it marks n reloadable.
+			n.files = append([]*os.File{}, files...)
+			return
+		}
 		for _, f := range files {
 			_ = f.Close()
 		}
 	}()
-	params := CustomParams{Socket: n.Socket}
+	params := CustomParams{Socket: n.Socket, Dir: dir}
 	for i := range opts.Listeners {
 		il, lerr := listenInherited(ctx, "tcp4", "127.0.0.1:0")
 		if lerr != nil {
@@ -124,7 +143,7 @@ func StartCustom(ctx context.Context, opts CustomOptions) (_ *Custom, err error)
 	if err != nil {
 		return nil, fmt.Errorf("lab: render custom config: %w", err)
 	}
-	spawnErr := n.spawn(ctx, record.HAProxyPath, dir, cfg, files)
+	spawnErr := n.spawn(ctx, record.HAProxyPath, dir, cfg, files, n.masterArgs()...)
 	if n.cmd != nil {
 		c.Node = n
 	}

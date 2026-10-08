@@ -73,7 +73,7 @@ func testParams(lab, prod, proxy string) configParams {
 		Node: "a", Socket: "/s", LabBind: lab, ProdBinds: []string{prod}, ProxyBind: proxy,
 		Responder: "127.0.0.1:1", PeriodMS: "10000", ExpireMS: "30000", LabTable: LabTable, ProdTable: ProdTable,
 		ProxyTable: ProxyTable, ClientHdr: ClientHeader, NodeHdr: NodeHeader, ListenerHdr: ListenerHeader,
-		KeyHdr: KeyHeader, LookupHdr: LookupHeader,
+		KeyHdr: KeyHeader, LookupHdr: LookupHeader, PIDHdr: PIDHeader,
 	}
 }
 
@@ -103,8 +103,15 @@ func TestConfigValidates(t *testing.T) {
 	enforcing.Limit = 100
 	enforcing.AuthHdr, enforcing.DenyHdr = AuthorityHeader, DenyHeader
 	enforcing.LocalRateHdr, enforcing.AggRateHdr = LocalRateHeader, AggRateHeader
+	side := enforcing
+	side.SideBind, side.SideTable = filepath.Join(t.TempDir(), "side.sock"), SideTable
+	sideLast := side
+	sideLast.SideLast = true
+	sideOnly := base
+	sideOnly.SideBind, sideOnly.SideTable = side.SideBind, SideTable
 	for name, p := range map[string]configParams{
 		"plain": base, "aggregator": agg, "output first": first, "enforcing": enforcing,
+		"side peers": side, "side peers only": sideOnly, "side table last": sideLast,
 	} {
 		cfg, err := renderConfig(p)
 		if err != nil {

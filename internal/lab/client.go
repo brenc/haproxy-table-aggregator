@@ -41,6 +41,9 @@ type Response struct {
 	// output's rate slot. Empty and -1 without enforcement.
 	Authority, Deny    string
 	LocalRate, AggRate int64
+	// PID is the HAProxy process that answered on the lab listener (see
+	// PIDHeader), or -1 when the response carried no value.
+	PID int64
 }
 
 // NewClient returns a Client whose connections originate from source, or
@@ -111,7 +114,7 @@ func newClient(dial func(context.Context, string, string) (net.Conn, error)) (*C
 // consult the Responder rather than assume either outcome.
 func (c *Client) Send(ctx context.Context, addr, clientIP string) (Response, error) {
 	id := c.prefix + "-" + strconv.FormatUint(c.seq.Add(1), 10)
-	resp := Response{ID: id, Lookup: -1, LocalRate: -1, AggRate: -1}
+	resp := Response{ID: id, Lookup: -1, LocalRate: -1, AggRate: -1, PID: -1}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/", http.NoBody)
 	if err != nil {
 		return resp, fmt.Errorf("request %s: %w", id, err)
@@ -134,7 +137,12 @@ func (c *Client) Send(ctx context.Context, addr, clientIP string) (Response, err
 	for _, f := range []struct {
 		hdr string
 		dst *int64
-	}{{LookupHeader, &resp.Lookup}, {LocalRateHeader, &resp.LocalRate}, {AggRateHeader, &resp.AggRate}} {
+	}{
+		{LookupHeader, &resp.Lookup},
+		{LocalRateHeader, &resp.LocalRate},
+		{AggRateHeader, &resp.AggRate},
+		{PIDHeader, &resp.PID},
+	} {
 		v := res.Header.Get(f.hdr)
 		if v == "" {
 			continue
