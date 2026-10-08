@@ -74,7 +74,8 @@
 // only entries of its current session: a HeldOver entry, from an earlier
 // session, is only ever seen on a source that is not Ready, and is never
 // counted. When the store detected that a source lost history it held (an
-// entry absent from or reset in a later session), the source stays
+// entry absent from a later session, or reported with a lower count, in
+// a later session or the same one), the source stays
 // Degraded until the lost entries could no longer change a rate; after
 // that, its counts may still lack what the lost entries counted until
 // their deadlines, so its contributions are marked HistoryLost and every

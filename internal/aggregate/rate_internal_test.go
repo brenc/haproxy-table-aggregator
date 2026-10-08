@@ -20,12 +20,12 @@ func TestSumRatesRefusesOtherPeriod(t *testing.T) {
 		Received: now, Deadline: now.Add(time.Minute), Period: 60000,
 		Rate: peermsg.FreqCounter{Curr: 6},
 	}
-	_, err := sumRates("t_in", peermsg.Key{}, 10000, roster, []snapshot.Contribution{{Source: "a", Entry: e}})
+	_, err := sumRates("t_in", peermsg.Key{}, 10000, roster, []snapshot.Contribution{{Source: "a", Entry: e}}, nil)
 	if !errors.Is(err, rate.ErrPeriod) {
 		t.Fatalf("entry period 60s in a 10s table: %v, want ErrPeriod", err)
 	}
 	e.Period = 10000
-	r, err := sumRates("t_in", peermsg.Key{}, 10000, roster, []snapshot.Contribution{{Source: "a", Entry: e}})
+	r, err := sumRates("t_in", peermsg.Key{}, 10000, roster, []snapshot.Contribution{{Source: "a", Entry: e}}, nil)
 	if err != nil || r.Sum != 6 {
 		t.Fatalf("matching period: %+v, %v", r, err)
 	}

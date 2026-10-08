@@ -117,6 +117,7 @@ type configParams struct {
 	Responder   string
 	PeriodMS    string
 	ExpireMS    string
+	LabSize     string
 	LabTable    string
 	ProdTable   string
 	ProxyTable  string
@@ -225,7 +226,7 @@ peers side
 {{- if .OutputFirst}}{{template "outputs" .}}{{end}}
 
 backend {{.LabTable}}
-    stick-table type ipv6 size 1k expire {{.ExpireMS}} store http_req_cnt,http_req_rate({{.PeriodMS}}){{if .AggName}} peers agg{{end}}
+    stick-table type ipv6 size {{or .LabSize "1k"}} expire {{.ExpireMS}} store http_req_cnt,http_req_rate({{.PeriodMS}}){{if .AggName}} peers agg{{end}}
 
 backend {{.ProdTable}}
     stick-table type ipv6 size 1k expire {{.ExpireMS}} store http_req_cnt,http_req_rate({{.PeriodMS}}){{if .AggName}} peers agg{{end}}

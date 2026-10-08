@@ -56,14 +56,33 @@
 // validity. Without TLS, sessions are plaintext and Start re-applies the
 // loopback gate.
 //
+// Until its hello is accepted, an inbound connection holds one of 64
+// places in handshake, for at most the handshake timeout; one remote IP
+// address may hold twice as many as there are configured sources (at
+// least 8), so the whole roster can reconnect at once from one address,
+// behind a NAT or on one host. A connection beyond either bound is closed
+// at once (logged at most once a second). So connections from one
+// address, authenticated or not, cannot keep sources connecting from
+// other addresses out of more than that address's share. A process
+// sharing a source's address (the same host, or the same NAT) can still
+// fill that address's share and delay the inbound sessions of every
+// source behind it (not those this daemon dials) until its connections
+// time out.
+//
 // # Event queue
 //
 // Table events (definitions, updates, resync replies) wait at most the
 // configured event timeout for room in the queue; on timeout the session
 // fails without acknowledging the update (see package peersession).
-// SessionUp and SessionDown wait for room until the manager closes (and
-// then at most the event timeout), so the application learns of every
-// session end unless it stops draining the queue.
+// SessionUp and SessionDown wait at most LifecycleWait for room. A
+// session whose SessionUp is not queued in time ends before it runs; a
+// SessionDown not queued in time is dropped, so that a consumer that has
+// stopped draining cannot keep a source's slot (and so every later
+// session of the source) waiting. The first event of the source queued
+// after a dropped lifecycle event carries Event.Gap, and
+// SourceStatus.Gaps counts them. Apply still receives every SessionDown
+// of a session whose SessionUp it received, so the application's state
+// never misses a session end.
 //
 // With Options.Apply the application also receives each event
 // synchronously before it is queued, and can refuse a table event; an
@@ -113,6 +132,12 @@ type Event struct {
 	// Body is a peersession.SessionUp, SessionDown, TableDefined,
 	// TableRejected, EntryUpdated, or SyncFinished.
 	Body peersession.Event
+	// Gap reports that lifecycle events of this source were dropped
+	// before this one because the queue stayed full (see Event queue in
+	// the package documentation): the last session queued before it may
+	// have ended without a SessionDown in the queue, and sessions may
+	// be missing entirely.
+	Gap bool
 }
 
 // ErrQueueFull is the cause a session reports when the event queue stayed
@@ -130,8 +155,35 @@ var ErrOutboundCurrent = errors.New("sources: the source's outbound session is c
 // errClosing refuses new sessions during shutdown.
 var errClosing = errors.New("sources: manager closing")
 
-// maxPendingInbound bounds connections accepted but not yet established.
-const maxPendingInbound = 64
+// Bounds on connections accepted but not yet established: in total, and
+// from one remote IP address, so that one address cannot hold every place
+// for the handshake timeout and delay the sessions of sources connecting
+// from others. A source opens one connection at a time (two briefly while
+// HAProxy reloads), so the per-address bound is twice the configured
+// sources, at least minPendingPerAddress and at most the total: every
+// configured source can reconnect at once from one address (behind one
+// NAT, or all on one host), as after this daemon restarts.
+const (
+	maxPendingInbound    = 64
+	minPendingPerAddress = 8
+)
+
+// pendingPerAddress returns the per-address bound for n configured
+// sources.
+func pendingPerAddress(n int) int {
+	return min(maxPendingInbound, max(minPendingPerAddress, 2*n))
+}
+
+// LifecycleWait returns how long SessionUp and SessionDown wait for room
+// in a full event queue: the longer of the event timeout and half the
+// handshake timeout. A consumer that drains in bursts still sees every
+// session, while one that stops draining delays a source's next session
+// by less than its handshake may take: a connection that arrives as its
+// predecessor's SessionDown starts waiting still has half its handshake
+// timeout left once the predecessor gives up.
+func LifecycleWait(cfg config.Config) time.Duration {
+	return max(cfg.EventTimeout, cfg.HandshakeTimeout/2)
+}
 
 // Options configures Start.
 type Options struct {
@@ -201,6 +253,14 @@ type Manager struct {
 	mu      sync.Mutex
 	slots   map[string]*slot
 	closing bool
+	// pendingFrom counts connections in handshake by remote IP, at most
+	// perAddress each.
+	pendingFrom map[string]int
+	perAddress  int
+	// refusedPending counts connections refused for lack of a place
+	// in handshake; refusedLogged is when that was last logged.
+	refusedPending uint64
+	refusedLogged  time.Time
 
 	closeOnce sync.Once
 }
@@ -213,6 +273,10 @@ type slot struct {
 	last    *active // most recently claimed session, current or ending
 	changed chan struct{}
 	lastErr error // why the last attempt or session failed
+	// gap records a lifecycle event dropped since the source's last
+	// queued event; gaps counts them all.
+	gap  bool
+	gaps uint64
 }
 
 // active is one claimed session.
@@ -287,7 +351,7 @@ func Start(ctx context.Context, opts Options) (*Manager, error) {
 		}
 		if out == nil {
 			var err error
-			if out, err = output.NewStore(cfg.OutputTables(), output.StoreOptions{}); err != nil {
+			if out, err = output.NewStore(cfg.OutputTables(), output.StoreOptions{MaxKeys: cfg.MaxPublishedKeys}); err != nil {
 				return nil, fmt.Errorf("sources: %w", err)
 			}
 		}
@@ -317,13 +381,15 @@ func Start(ctx context.Context, opts Options) (*Manager, error) {
 			Output:           out,
 			Refresh:          opts.OutputRefresh,
 		},
-		log:     log,
-		dial:    opts.Dial,
-		tls:     peers,
-		ln:      opts.Listener,
-		events:  make(chan Event, cfg.EventQueue),
-		pending: make(chan struct{}, maxPendingInbound),
-		slots:   map[string]*slot{},
+		log:         log,
+		dial:        opts.Dial,
+		tls:         peers,
+		ln:          opts.Listener,
+		events:      make(chan Event, cfg.EventQueue),
+		pending:     make(chan struct{}, maxPendingInbound),
+		pendingFrom: map[string]int{},
+		perAddress:  pendingPerAddress(len(cfg.Sources)),
+		slots:       map[string]*slot{},
 	}
 	if m.dial == nil {
 		m.dial = func(ctx context.Context, address string) (net.Conn, error) {
@@ -471,6 +537,9 @@ type SourceStatus struct {
 	// LastErr is why the source's last connection attempt or session
 	// failed, or nil.
 	LastErr error
+	// Gaps counts the source's SessionUp and SessionDown events that
+	// were dropped because the event queue stayed full (Event.Gap).
+	Gaps uint64
 }
 
 // Status returns every source's status, in configuration order.
@@ -480,7 +549,7 @@ func (m *Manager) Status() []SourceStatus {
 	out := make([]SourceStatus, 0, len(m.cfg.Sources))
 	for _, s := range m.cfg.Sources {
 		sl := m.slots[s.Name]
-		st := SourceStatus{Name: s.Name, Session: sl.gen, LastErr: sl.lastErr}
+		st := SourceStatus{Name: s.Name, Session: sl.gen, LastErr: sl.lastErr, Gaps: sl.gaps}
 		if a := sl.cur; a != nil && a.up {
 			st.Up, st.Direction, st.Stats = true, a.dir, a.conn.Stats()
 		}
@@ -618,8 +687,12 @@ func (m *Manager) run(sl *slot, a *active, up peersession.SessionUp) {
 	err := a.conn.Run(a.ctx, func(ctx context.Context, ev peersession.Event) error {
 		return m.emit(ctx, sl, a, ev)
 	})
-	// Close before queueing SessionDown, which may wait for room.
+	// Close before queueing SessionDown, which may wait for room, and
+	// stop reporting the session as up meanwhile.
 	_ = a.conn.Close()
+	m.mu.Lock()
+	a.up = false
+	m.mu.Unlock()
 	switch {
 	case expired.Load() && m.ctx.Err() == nil:
 		err = fmt.Errorf("%w: session ended: a certificate's validity ended at %s", ErrTLS,
@@ -640,52 +713,67 @@ func (m *Manager) emit(ctx context.Context, sl *slot, a *active, ev peersession.
 			return err
 		}
 	}
-	select {
-	case m.events <- e:
-		return nil
-	default:
-	}
-	t := time.NewTimer(m.cfg.EventTimeout)
-	defer t.Stop()
-	select {
-	case m.events <- e:
-		return nil
-	case <-t.C:
+	if !m.queue(ctx, sl, e, m.cfg.EventTimeout) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return fmt.Errorf("%w for %v", ErrQueueFull, m.cfg.EventTimeout)
-	case <-ctx.Done():
-		return ctx.Err()
 	}
+	return nil
 }
 
-// emitLifecycle queues SessionUp or SessionDown. It waits for room until
-// the manager closes, and then at most the event timeout, so that a
-// consumer still draining the queue during Close learns of every session
-// end. It reports whether the event was queued.
+// emitLifecycle queues SessionUp or SessionDown, waiting at most
+// LifecycleWait, and reports whether it was queued; a dropped event marks
+// the source's next queued event with Event.Gap.
 func (m *Manager) emitLifecycle(sl *slot, a *active, ev peersession.Event) bool {
 	e := Event{Source: sl.name, Session: a.gen, Body: ev}
 	_, down := ev.(peersession.SessionDown)
 	if down && m.apply != nil {
 		_ = m.apply(e)
 	}
-	queued := m.queueLifecycle(e)
+	queued := m.queue(context.Background(), sl, e, LifecycleWait(m.cfg))
+	if !queued {
+		m.mu.Lock()
+		sl.gap = true
+		sl.gaps++
+		m.mu.Unlock()
+		m.log.Warn("event queue full: lifecycle event dropped", "source", sl.name, "session", a.gen,
+			"event", fmt.Sprintf("%T", ev), "waited", LifecycleWait(m.cfg))
+	}
 	if !down && queued && m.apply != nil {
 		_ = m.apply(e)
 	}
 	return queued
 }
 
-func (m *Manager) queueLifecycle(e Event) bool {
+// queue puts e on the event queue, waiting at most wait for room (or
+// until ctx ends), and reports whether it did. It stamps e with the
+// source's pending gap and clears that once e is queued. Events of one
+// source are never queued concurrently: a session's events come from its
+// goroutine, and the next session starts only after the previous one
+// finished queueing.
+func (m *Manager) queue(ctx context.Context, sl *slot, e Event, wait time.Duration) bool {
+	m.mu.Lock()
+	e.Gap = sl.gap
+	m.mu.Unlock()
+	queued := false
 	select {
 	case m.events <- e:
-		return true
-	case <-m.ctx.Done():
+		queued = true
+	default:
+		t := time.NewTimer(wait)
+		select {
+		case m.events <- e:
+			queued = true
+		case <-t.C:
+		case <-ctx.Done():
+		}
+		t.Stop()
 	}
-	t := time.NewTimer(m.cfg.EventTimeout)
-	defer t.Stop()
-	select {
-	case m.events <- e:
-		return true
-	case <-t.C:
-		return false
+	if queued && e.Gap {
+		m.mu.Lock()
+		sl.gap = false
+		m.mu.Unlock()
 	}
+	return queued
 }

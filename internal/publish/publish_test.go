@@ -43,15 +43,22 @@ func (c *fakeClock) Advance(d time.Duration) {
 // harness drives a two-source snapshot store under a fake clock through a
 // Publisher, whose passes the test runs directly.
 type harness struct {
-	t     *testing.T
-	clock *fakeClock
-	snap  *snapshot.Store
-	out   *output.Store
-	pub   *publish.Publisher
-	ids   map[string]peermsg.UpdateID
+	t      testing.TB
+	clock  *fakeClock
+	snap   *snapshot.Store
+	out    *output.Store
+	pub    *publish.Publisher
+	ids    map[string]peermsg.UpdateID
+	counts map[string]uint32
 }
 
 func newHarness(t *testing.T, opts publish.Options) *harness {
+	t.Helper()
+	return newHarnessOut(t, opts, output.StoreOptions{})
+}
+
+// newHarnessOut is newHarness with the output store's options.
+func newHarnessOut(t *testing.T, opts publish.Options, outOpts output.StoreOptions) *harness {
 	t.Helper()
 	c := &fakeClock{t: time.Now()}
 	snap, err := snapshot.New(snapshot.Options{
@@ -64,7 +71,7 @@ func newHarness(t *testing.T, opts publish.Options) *harness {
 	out, err := output.NewStore([]output.Table{
 		{Name: outTable, Kind: output.KindAggregate, Expiry: 3 * period},
 		{Name: "t_meta", Kind: output.KindMetadata, Expiry: 2000},
-	}, output.StoreOptions{})
+	}, outOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,14 +108,21 @@ func (h *harness) sync(src string) {
 }
 
 // counter delivers source src's counter for k: curr events in a period
-// that started age ms ago, none in the period before.
+// that started age ms ago, none in the period before. The count only
+// grows (by curr, saturating), as at a source that never resets: a lower
+// count would be lost history.
 func (h *harness) counter(src string, k peermsg.Key, curr uint32, age peermsg.Millis) {
 	h.t.Helper()
 	h.ids[src]++
+	if h.counts == nil {
+		h.counts = map[string]uint32{}
+	}
+	ck := src + "/" + k.String()
+	h.counts[ck] += min(curr, math.MaxUint32-h.counts[ck])
 	h.apply(src, 1, peersession.EntryUpdated{ID: 1, Table: inTable, Expiry: 3 * period, Update: peermsg.Update{
 		ID: h.ids[src], Key: k, Received: h.clock.Now(),
 		Values: []peermsg.Value{
-			{Type: peermsg.DataHTTPReqCnt, Uint: curr},
+			{Type: peermsg.DataHTTPReqCnt, Uint: h.counts[ck]},
 			{Type: peermsg.DataHTTPReqRate, Freq: peermsg.FreqCounter{Age: age, Curr: curr}},
 		},
 	}})
@@ -342,11 +356,11 @@ func TestRetireIdle(t *testing.T) {
 	h.counter("a", k1, 5, 0)
 	h.counter("a", k2, 0, 0)
 	h.pub.Pass()
+	if _, ok := h.published(k2); ok {
+		t.Fatal("zero-rate k2 published: a missing key already decides as zero")
+	}
 	time.Sleep(2 * time.Millisecond)
 	h.pub.Pass()
-	if _, ok := h.published(k2); ok {
-		t.Fatal("zero-rate k2 not retired")
-	}
 	if v, ok := h.published(k1); !ok || v != 5 {
 		t.Fatalf("k1 %d %v", v, ok)
 	}
@@ -359,7 +373,7 @@ func TestRetireIdle(t *testing.T) {
 	if _, ok := h.published(k1); ok {
 		t.Fatal("decayed k1 not retired")
 	}
-	if st := h.pub.Stats(); st.Retired != 2 || st.Published != 0 {
+	if st := h.pub.Stats(); st.Retired != 1 || st.Published != 0 {
 		t.Fatalf("stats %+v", st)
 	}
 	h.counter("b", k1, 3, 0)
@@ -514,10 +528,18 @@ func TestRetireIdleBatch(t *testing.T) {
 	for i := 1; i <= 3; i++ {
 		k := key(t, "2001:db8:"+string(rune('0'+i))+"::")
 		ks = append(ks, k)
-		h.counter("a", k, 0, 0)
+		h.counter("a", k, 1, 0)
 	}
-	// The first pass publishes the three zero rates and, its retirement
-	// being due, retires them together.
+	h.pub.Pass()
+	if st := h.pub.Stats(); st.Published != 3 {
+		t.Fatalf("stats %+v", st)
+	}
+	// The three rates decay to 0 at the same moment: the pass that
+	// evaluates them publishes the zeros and, its retirement being due,
+	// retires them together.
+	h.clock.Advance(25 * time.Second)
+	h.heartbeat()
+	time.Sleep(2 * time.Millisecond)
 	h.pub.Pass()
 	if got := h.out.Retired(); got != 3 {
 		t.Fatalf("retired %d keys, want 3", got)

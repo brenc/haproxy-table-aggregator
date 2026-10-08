@@ -110,6 +110,10 @@ type Options struct {
 	// alike, read its rate clock from that shared mapping (see
 	// src/stats-file.c).
 	ShmStatsFile bool
+	// LabTableSize, when positive, is the size of LabTable (default
+	// 1k entries), so that a test can fill it and make HAProxy evict
+	// its least recently used entries.
+	LabTableSize int
 }
 
 // Aggregator describes the aggregator peer the lab nodes are configured
@@ -507,6 +511,10 @@ func (l *Lab) startNode(ctx context.Context, haproxy, name string, opts Options,
 		}
 	}
 
+	labSize := "1k"
+	if opts.LabTableSize > 0 {
+		labSize = strconv.Itoa(opts.LabTableSize)
+	}
 	cfg, err := renderConfig(configParams{
 		Node:         name,
 		Socket:       n.Socket,
@@ -516,6 +524,7 @@ func (l *Lab) startNode(ctx context.Context, haproxy, name string, opts Options,
 		Responder:    l.Responder.Addr(),
 		PeriodMS:     millis(l.Period),
 		ExpireMS:     millis(ExpiryFactor * l.Period),
+		LabSize:      labSize,
 		LabTable:     LabTable,
 		ProdTable:    ProdTable,
 		ProxyTable:   ProxyTable,

@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"container/heap"
 	"fmt"
 	"sync"
 	"time"
@@ -36,7 +37,11 @@ type source struct {
 	fault    error
 	tables   map[string]*table
 	entries  int
-	loss     Loss
+	// expiry orders every stored entry of the source by deadline, so
+	// that expiry and NextDeadline cost the entries that expire, not a
+	// scan of all of them.
+	expiry deadlines
+	loss   Loss
 
 	accepted, refused, stale, expired, decreases, released uint64
 }
@@ -47,7 +52,90 @@ type table struct {
 	def      peermsg.Definition
 	defined  bool
 	rejected error
-	entries  map[peermsg.Key]Entry
+	entries  map[peermsg.Key]*stored
+	// peak is the most entries held since the map was last rebuilt: Go
+	// maps keep their peak size, so shrink rebuilds a mostly empty one.
+	peak int
+}
+
+// shrinkMin is the map size below which shrinking is not worth it.
+const shrinkMin = 1024
+
+// shrink rebuilds t's entry map once it holds under a quarter of its
+// peak, so that memory taken by a burst of keys is given back after they
+// expire. The copy is amortized over the removals that preceded it.
+func (t *table) shrink() {
+	if t.peak >= shrinkMin && len(t.entries) < t.peak/4 {
+		m := make(map[peermsg.Key]*stored, len(t.entries))
+		for k, v := range t.entries {
+			m[k] = v
+		}
+		t.entries, t.peak = m, len(m)
+	}
+}
+
+// stored is one entry as the store keeps it: the entry, where it lives,
+// and its position in the source's deadline heap.
+type stored struct {
+	Entry
+	table *table
+	key   peermsg.Key
+	index int
+}
+
+// deadlines is a min-heap of a source's stored entries by deadline
+// (container/heap); each entry records its own index.
+type deadlines []*stored
+
+func (d deadlines) Len() int           { return len(d) }
+func (d deadlines) Less(i, j int) bool { return d[i].Deadline.Before(d[j].Deadline) }
+
+func (d deadlines) Swap(i, j int) {
+	d[i], d[j] = d[j], d[i]
+	d[i].index, d[j].index = i, j
+}
+
+func (d *deadlines) Push(x any) {
+	e, _ := x.(*stored)
+	e.index = len(*d)
+	*d = append(*d, e)
+}
+
+func (d *deadlines) Pop() any {
+	old := *d
+	n := len(old) - 1
+	e := old[n]
+	old[n] = nil
+	*d = old[:n]
+	e.index = -1
+	// Give back the backing array once it is mostly empty, so that a
+	// burst of keys does not pin its peak size after it expires.
+	if c := cap(*d); c > 1024 && n < c/4 {
+		*d = append(deadlines(nil), (*d)...)
+	}
+	return e
+}
+
+// put stores e under key k of table t, replacing any stored entry, and
+// keeps the deadline heap and the entry count current. Callers hold s.mu.
+func (src *source) put(t *table, k peermsg.Key, e Entry) {
+	if st := t.entries[k]; st != nil {
+		st.Entry = e
+		heap.Fix(&src.expiry, st.index)
+		return
+	}
+	st := &stored{Entry: e, table: t, key: k}
+	t.entries[k] = st
+	t.peak = max(t.peak, len(t.entries))
+	heap.Push(&src.expiry, st)
+	src.entries++
+}
+
+// remove deletes the stored entry st. Callers hold s.mu.
+func (src *source) remove(st *stored) {
+	heap.Remove(&src.expiry, st.index)
+	delete(st.table.entries, st.key)
+	src.entries--
 }
 
 // New returns an empty store for the roster and tables in opts: every
@@ -81,7 +169,7 @@ func New(opts Options) (*Store, error) {
 		}
 		src := &source{name: name, tables: map[string]*table{}}
 		for _, t := range opts.Tables {
-			src.tables[t.Name] = &table{spec: t, entries: map[peermsg.Key]Entry{}}
+			src.tables[t.Name] = &table{spec: t, entries: map[peermsg.Key]*stored{}}
 		}
 		s.sources[name] = src
 	}
@@ -205,12 +293,15 @@ func (s *Store) update(src *source, ev peersession.EntryUpdated) error {
 	}
 	e.Session = src.session
 	now := s.now()
-	old, had := t.entries[u.Key]
+	var old Entry
+	st, had := t.entries[u.Key]
+	if had {
+		old = st.Entry
+	}
 	if had && !old.Deadline.After(now) {
 		// Expired but not yet purged: it is already invisible, and its
 		// value and history must not carry into a new entry.
-		delete(t.entries, u.Key)
-		src.entries--
+		src.remove(st)
 		src.expired++
 		had = false
 	}
@@ -219,11 +310,14 @@ func (s *Store) update(src *source, ev peersession.EntryUpdated) error {
 		return nil
 	}
 	lowered := had && e.Count < old.Count
-	if lowered && old.Session < e.Session && e.Deadline.After(now) {
-		// Lower in a later session: the source recreated or reset the
-		// entry while no session was reporting it, so whatever the old
-		// value counted (its rate history included) is gone there.
-		s.noteLoss(src, t, old, now, true)
+	if lowered && e.Deadline.After(now) {
+		// The source recreated or reset the entry (or its count
+		// wrapped): whatever the old value counted, its rate history
+		// included, is gone there. In a later session that happened
+		// while no session was reporting the entry; within the session
+		// it is an eviction (LRU at a full table, or a runtime clear)
+		// and recreation, which the wire does not report otherwise.
+		s.noteLoss(src, t, old, now, true, old.Session < e.Session)
 	}
 	if had {
 		e.Decreases, e.LastDecrease = old.Decreases, old.LastDecrease
@@ -236,8 +330,7 @@ func (s *Store) update(src *source, ev peersession.EntryUpdated) error {
 	}
 	if !e.Deadline.After(now) {
 		if had {
-			delete(t.entries, u.Key)
-			src.entries--
+			src.remove(st)
 		}
 		src.expired++
 		return nil
@@ -255,10 +348,7 @@ func (s *Store) update(src *source, ev peersession.EntryUpdated) error {
 			return refuse(ErrCapacity, "source %s: %d entries", src.name, src.entries)
 		}
 	}
-	if !had {
-		src.entries++
-	}
-	t.entries[u.Key] = e
+	src.put(t, u.Key, e)
 	src.accepted++
 	if lowered {
 		src.decreases++
@@ -317,29 +407,31 @@ func entryFrom(u peermsg.Update, def peermsg.Definition) (Entry, error) {
 // session than its current one. An entry still unexpired beyond LossGrace
 // is recorded as lost history (noteLoss). Callers hold s.mu.
 func (s *Store) release(src *source, now time.Time, t *table) {
-	for k, e := range t.entries {
+	for _, st := range t.entries {
+		e := st.Entry
 		if e.Session >= src.session {
 			continue
 		}
-		delete(t.entries, k)
-		src.entries--
+		src.remove(st)
 		if !e.Deadline.After(now) {
 			src.expired++
 			continue
 		}
 		src.released++
-		s.noteLoss(src, t, e, now, false)
+		s.noteLoss(src, t, e, now, false, true)
 	}
+	t.shrink()
 }
 
 // noteLoss records that src no longer holds the history old (an entry of
 // table t) represents, unless old was due to expire within LossGrace
 // anyway: the source then expired it on its own clock. recreated
-// distinguishes a lower value in a later session from an entry absent
-// from it. The loss windows cover both the history old reported and
-// whatever the entry counted unreported before the current session came
-// up (see Recovery in the package documentation). Callers hold s.mu.
-func (s *Store) noteLoss(src *source, t *table, old Entry, now time.Time, recreated bool) {
+// distinguishes a lower value from an entry absent from a later
+// session. The loss windows cover the history old reported and, when
+// the loss spans sessions (spans), whatever the entry counted
+// unreported before the current session came up (see Recovery in the
+// package documentation). Callers hold s.mu.
+func (s *Store) noteLoss(src *source, t *table, old Entry, now time.Time, recreated, spans bool) {
 	if !old.Deadline.After(now.Add(LossGrace)) {
 		return
 	}
@@ -356,6 +448,12 @@ func (s *Store) noteLoss(src *source, t *table, old Entry, now time.Time, recrea
 	rateUntil := rate.Counter{Value: old.Rate, Period: old.Period, Received: old.Received}.ZeroAt()
 	if old.Deadline.Before(rateUntil) {
 		rateUntil = old.Deadline
+	}
+	if !spans {
+		// Within a session every change was reported as it happened,
+		// so the last report is the history lost.
+		s.extendLoss(l, countUntil, rateUntil, now)
+		return
 	}
 	// Unreported history: no session reported the entry from the end of
 	// old's session until the current one came up, so the source may
@@ -377,6 +475,11 @@ func (s *Store) noteLoss(src *source, t *table, old Entry, now time.Time, recrea
 	if unreported.After(rateUntil) {
 		rateUntil = unreported
 	}
+	s.extendLoss(l, countUntil, rateUntil, now)
+}
+
+// extendLoss extends l's windows to countUntil and rateUntil.
+func (s *Store) extendLoss(l *Loss, countUntil, rateUntil, now time.Time) {
 	if countUntil.After(l.CountUntil) {
 		l.CountUntil = countUntil
 	}
@@ -425,35 +528,35 @@ func (s *Store) Expire() int {
 	return n
 }
 
+// expireSource removes src's entries whose deadline has passed, earliest
+// first, at O(log n) each: entries that do not expire cost nothing.
+// Callers hold s.mu.
 func (s *Store) expireSource(src *source, now time.Time) int {
 	n := 0
-	for _, t := range src.tables {
-		for k, e := range t.entries {
-			if !e.Deadline.After(now) {
-				delete(t.entries, k)
-				n++
-			}
+	for len(src.expiry) > 0 && !src.expiry[0].Deadline.After(now) {
+		src.remove(src.expiry[0])
+		n++
+	}
+	if n > 0 {
+		for _, t := range src.tables {
+			t.shrink()
 		}
 	}
-	src.entries -= n
 	src.expired += uint64(n)
 	return n
 }
 
 // NextDeadline returns the earliest entry deadline, if any entry is
-// stored, so that a caller can schedule Expire.
+// stored, so that a caller can schedule Expire. It costs one comparison
+// per source.
 func (s *Store) NextDeadline() (time.Time, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var next time.Time
 	found := false
 	for _, src := range s.sources {
-		for _, t := range src.tables {
-			for _, e := range t.entries {
-				if !found || e.Deadline.Before(next) {
-					next, found = e.Deadline, true
-				}
-			}
+		if len(src.expiry) > 0 && (!found || src.expiry[0].Deadline.Before(next)) {
+			next, found = src.expiry[0].Deadline, true
 		}
 	}
 	return next, found
@@ -467,11 +570,11 @@ func (s *Store) Lookup(sourceName, tableName string, key peermsg.Key) (Entry, bo
 	if src == nil || src.tables[tableName] == nil {
 		return Entry{}, false
 	}
-	e, ok := src.tables[tableName].entries[key]
-	if !ok || !e.Deadline.After(s.now()) {
+	st, ok := src.tables[tableName].entries[key]
+	if !ok || !st.Deadline.After(s.now()) {
 		return Entry{}, false
 	}
-	return e, true
+	return st.Entry, true
 }
 
 // Contributions returns every source's unexpired entry for the table and
@@ -488,8 +591,8 @@ func (s *Store) Contributions(tableName string, key peermsg.Key) []Contribution 
 		if t == nil {
 			continue
 		}
-		if e, ok := t.entries[key]; ok && e.Deadline.After(now) {
-			out = append(out, Contribution{Source: name, Entry: e})
+		if st, ok := t.entries[key]; ok && st.Deadline.After(now) {
+			out = append(out, Contribution{Source: name, Entry: st.Entry})
 		}
 	}
 	return out
@@ -531,9 +634,37 @@ func (s *Store) KeyView(tableName string, key peermsg.Key) (r Roster, contributi
 	now := s.now()
 	r = s.roster(now)
 	for _, name := range s.order {
-		if e, found := s.sources[name].tables[tableName].entries[key]; found && e.Deadline.After(now) {
-			contributions = append(contributions, Contribution{Source: name, Entry: e})
+		if st, found := s.sources[name].tables[tableName].entries[key]; found && st.Deadline.After(now) {
+			contributions = append(contributions, Contribution{Source: name, Entry: st.Entry})
 		}
+	}
+	return r, contributions, true
+}
+
+// KeyViews is KeyView for several keys: one roster and every key's
+// contributions (contributions[i] for keys[i]), all read at one moment
+// under one lock. The roster is built once for the batch rather than once
+// per key; callers bound the batch, since the lock is held throughout.
+func (s *Store) KeyViews(tableName string, keys []peermsg.Key) (r Roster, contributions [][]Contribution, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.isTable(tableName) {
+		return Roster{}, nil, false
+	}
+	now := s.now()
+	r = s.roster(now)
+	// One backing array for the batch: each key has at most one
+	// contribution per source.
+	contributions = make([][]Contribution, len(keys))
+	backing := make([]Contribution, 0, len(keys)*len(s.order))
+	for i, key := range keys {
+		start := len(backing)
+		for _, name := range s.order {
+			if st, found := s.sources[name].tables[tableName].entries[key]; found && st.Deadline.After(now) {
+				backing = append(backing, Contribution{Source: name, Entry: st.Entry})
+			}
+		}
+		contributions[i] = backing[start:len(backing):len(backing)]
 	}
 	return r, contributions, true
 }
@@ -552,8 +683,8 @@ func (s *Store) Keys(tableName string) []peermsg.Key {
 	seen := map[peermsg.Key]bool{}
 	var out []peermsg.Key
 	for _, name := range s.order {
-		for k, e := range s.sources[name].tables[tableName].entries {
-			if !seen[k] && e.Deadline.After(now) {
+		for k, st := range s.sources[name].tables[tableName].entries {
+			if !seen[k] && st.Deadline.After(now) {
 				seen[k] = true
 				out = append(out, k)
 			}
@@ -635,8 +766,8 @@ func (s *Store) report(src *source, now time.Time) SourceReport {
 		rep.State, rep.Reason = Degraded, fmt.Sprintf("synchronized without announcing input tables %v", missing)
 	case now.Before(src.loss.RateUntil):
 		rep.State = Degraded
-		rep.Reason = fmt.Sprintf("history lost: %d entries absent from and %d reset in a later session "+
-			"(last in session %d); rates complete again in %v", src.loss.Absent, src.loss.Recreated,
+		rep.Reason = fmt.Sprintf("history lost: %d entries absent from a later session and %d recreated "+
+			"lower (last in session %d); rates complete again in %v", src.loss.Absent, src.loss.Recreated,
 			src.loss.Session, src.loss.RateUntil.Sub(now).Round(time.Millisecond))
 	default:
 		rep.State = Ready

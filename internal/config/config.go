@@ -70,6 +70,25 @@
 // lease, HAProxy never treats an aggregate as authoritative. request_resync
 // may only be true (the default): a source becomes ready only after a
 // complete resync.
+//
+// # Resource bounds
+//
+// Every in-memory structure has a configured or fixed bound, validated
+// here before any listener opens; changing one needs a restart:
+//
+//   - max_source_entries (default 131072, at most 4194304): snapshot
+//     entries per source; sources times max_source_entries at most
+//     MaxTotalEntries. A new key beyond it is refused and degrades the
+//     source (local fallback) until a later session's complete resync.
+//   - max_published_keys (default 262144, at most 1048576): keys published
+//     across the aggregate outputs. Beyond it no lease is granted until
+//     every key that needs publishing fits again.
+//   - event_queue (default 1024): queued session events; a full queue
+//     ends the waiting session (see package sources).
+//   - Fixed per session: the parser buffer (package peerwire limits) and
+//     the output queue (peersession.HardBacklog); in total: 64
+//     connections in handshake, from one IP address twice the configured
+//     sources (at least 8; see package sources).
 package config
 
 import (
@@ -123,10 +142,18 @@ const (
 // HAProxy heartbeats every 3 seconds when idle, so a timeout below 4
 // seconds would fail quiet but healthy sources, and above 8 seconds a
 // silent source could not fall back within the 10-second target.
+//
+// MaxTotalEntries bounds every source's entry capacity together (sources
+// times max_source_entries): phase 14 measured about 280 bytes of heap
+// per stored entry, so the bound keeps a valid configuration's snapshots
+// within a few GiB. Published keys are bounded separately
+// (max_published_keys, output.MaxMaxKeys), because every session teaches
+// them all at once.
 const (
 	MinHealthTimeout    = 4 * time.Second
 	MaxHealthTimeout    = 8 * time.Second
 	MaxMaxSourceEntries = 1 << 22
+	MaxTotalEntries     = 1 << 23
 )
 
 // Limits on timing settings. HAProxy declares a peer dead when a whole
@@ -205,6 +232,12 @@ type Config struct {
 	// delivered; if that is not enough, the update is refused and
 	// degrades the source (see package snapshot).
 	MaxSourceEntries int
+	// MaxPublishedKeys bounds the keys published across every aggregate
+	// output table (output.StoreOptions.MaxKeys). A key that needs
+	// publishing beyond it withholds authority until every key fits
+	// again (see package publish). Zero, in a Config built directly,
+	// means output.DefaultMaxKeys.
+	MaxPublishedKeys int
 }
 
 // Source is one configured source peer. Its Name is both its logical
@@ -318,6 +351,7 @@ type File struct {
 	RequestResync                *bool        `json:"request_resync"`
 	HealthTimeout                *Duration    `json:"health_timeout"`
 	MaxSourceEntries             *int         `json:"max_source_entries"`
+	MaxPublishedKeys             *int         `json:"max_published_keys"`
 }
 
 // FileSource is one entry of File.Sources.
@@ -705,6 +739,18 @@ func (c *Config) setTiming(f File) error {
 	}
 	if c.MaxSourceEntries < 1 || c.MaxSourceEntries > MaxMaxSourceEntries {
 		return invalid("max_source_entries: %d is outside 1..%d", c.MaxSourceEntries, MaxMaxSourceEntries)
+	}
+	if total := len(c.Sources) * c.MaxSourceEntries; total > MaxTotalEntries {
+		return invalid("max_source_entries: %d sources x %d entries = %d, more than the %d entries all sources may "+
+			"hold together; lower max_source_entries", len(c.Sources), c.MaxSourceEntries, total, MaxTotalEntries)
+	}
+	c.MaxPublishedKeys = output.DefaultMaxKeys
+	if f.MaxPublishedKeys != nil {
+		c.MaxPublishedKeys = *f.MaxPublishedKeys
+	}
+	if c.MaxPublishedKeys < 1 || c.MaxPublishedKeys > output.MaxMaxKeys {
+		return invalid("max_published_keys: %d is outside 1..%d; every session teaches every published key at "+
+			"once", c.MaxPublishedKeys, output.MaxMaxKeys)
 	}
 	c.RequestResync = f.RequestResync == nil || *f.RequestResync
 	if !c.RequestResync {

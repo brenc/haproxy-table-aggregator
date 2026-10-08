@@ -34,12 +34,12 @@ func (c *fakeClock) Advance(d time.Duration) { c.t = c.t.Add(d) }
 
 // harness drives a store with events stamped by its fake clock.
 type harness struct {
-	t     *testing.T
+	t     testing.TB
 	clock *fakeClock
 	s     *snapshot.Store
 }
 
-func newHarness(t *testing.T, capacity int, srcs ...string) *harness {
+func newHarness(t testing.TB, capacity int, srcs ...string) *harness {
 	t.Helper()
 	c := &fakeClock{t: time.Now()}
 	s, err := snapshot.New(snapshot.Options{

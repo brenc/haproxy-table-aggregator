@@ -170,7 +170,9 @@ func checkLifecycle(t *testing.T, evs []sources.Event) {
 		}
 		switch ev.Body.(type) {
 		case peersession.SessionUp:
-			if s.up {
+			// After a gap the previous session's SessionDown may have
+			// been dropped.
+			if s.up && !ev.Gap {
 				t.Fatalf("event %d: %s session %d up while session %d is still up\n%s",
 					i, ev.Source, ev.Session, s.session, describe(evs))
 			}

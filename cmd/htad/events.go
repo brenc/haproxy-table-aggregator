@@ -18,6 +18,9 @@ type eventLine struct {
 	Source  string    `json:"source"`
 	Session uint64    `json:"session"`
 	Type    string    `json:"type"`
+	// Gap marks the first line after lifecycle events of the source were
+	// dropped because this output fell behind (sources.Event.Gap).
+	Gap bool `json:"gap,omitempty"`
 
 	Direction  string `json:"direction,omitempty"`
 	RemoteAddr string `json:"remote_addr,omitempty"`
@@ -50,7 +53,7 @@ type freqLine struct {
 }
 
 func writeEvent(w io.Writer, ev sources.Event) error {
-	line := eventLine{Source: ev.Source, Session: ev.Session}
+	line := eventLine{Source: ev.Source, Session: ev.Session, Gap: ev.Gap}
 	switch b := ev.Body.(type) {
 	case peersession.SessionUp:
 		line.Type, line.Time = "session_up", b.At

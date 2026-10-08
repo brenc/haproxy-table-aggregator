@@ -173,7 +173,7 @@ func start(ctx context.Context, cfg config.Config, log *slog.Logger, h hooks) (*
 	if err != nil {
 		return nil, err
 	}
-	out, err := output.NewStore(cfg.OutputTables(), output.StoreOptions{})
+	out, err := output.NewStore(cfg.OutputTables(), output.StoreOptions{MaxKeys: cfg.MaxPublishedKeys})
 	if err != nil {
 		return nil, err
 	}

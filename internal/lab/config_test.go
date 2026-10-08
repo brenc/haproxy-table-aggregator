@@ -86,7 +86,7 @@ func TestRenderAggregatorPeers(t *testing.T) {
 func testParams(lab, prod, proxy string) configParams {
 	return configParams{
 		Node: "a", Socket: "/s", LabBind: lab, ProdBinds: []string{prod}, ProxyBind: proxy,
-		Responder: "127.0.0.1:1", PeriodMS: "10000", ExpireMS: "30000", LabTable: LabTable, ProdTable: ProdTable,
+		Responder: "127.0.0.1:1", PeriodMS: "10000", ExpireMS: "30000", LabSize: "1k", LabTable: LabTable, ProdTable: ProdTable,
 		ProxyTable: ProxyTable, ClientHdr: ClientHeader, NodeHdr: NodeHeader, ListenerHdr: ListenerHeader,
 		KeyHdr: KeyHeader, LookupHdr: LookupHeader, PIDHdr: PIDHeader,
 	}

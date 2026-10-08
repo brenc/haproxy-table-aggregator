@@ -33,19 +33,76 @@ func (m *Manager) acceptLoop() {
 			continue
 		}
 		delay = 0
-		select {
-		case m.pending <- struct{}{}:
-		default:
-			m.log.Warn("too many connections in handshake; closing", "remote", nc.RemoteAddr().String())
-			_ = nc.Close()
+		from := remoteIP(nc.RemoteAddr())
+		if !m.takePending(from) {
+			m.refusePending(nc)
 			continue
 		}
 		m.wg.Go(func() {
 			var once sync.Once
-			done := func() { once.Do(func() { <-m.pending }) }
+			done := func() { once.Do(func() { m.releasePending(from) }) }
 			defer done()
 			m.serveInbound(nc, done)
 		})
+	}
+}
+
+// remoteIP returns the IP address part of a connection's remote address.
+func remoteIP(a net.Addr) string {
+	if ta, ok := a.(*net.TCPAddr); ok {
+		return ta.IP.String()
+	}
+	host, _, err := net.SplitHostPort(a.String())
+	if err != nil {
+		return a.String()
+	}
+	return host
+}
+
+// takePending takes a place among the connections in handshake for one
+// from the remote IP from, if there is one in total and for that
+// address.
+func (m *Manager) takePending(from string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pendingFrom[from] >= m.perAddress {
+		return false
+	}
+	select {
+	case m.pending <- struct{}{}:
+	default:
+		return false
+	}
+	m.pendingFrom[from]++
+	return true
+}
+
+// releasePending gives back a place takePending took.
+func (m *Manager) releasePending(from string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	<-m.pending
+	if m.pendingFrom[from]--; m.pendingFrom[from] == 0 {
+		delete(m.pendingFrom, from)
+	}
+}
+
+// refusePending closes a connection that found no place in handshake. It
+// logs at most once a second, with the number refused, so a flood of
+// connections cannot flood the log as well.
+func (m *Manager) refusePending(nc net.Conn) {
+	_ = nc.Close()
+	m.mu.Lock()
+	m.refusedPending++
+	n, now := m.refusedPending, time.Now()
+	logIt := now.Sub(m.refusedLogged) >= time.Second
+	if logIt {
+		m.refusedLogged = now
+	}
+	m.mu.Unlock()
+	if logIt {
+		m.log.Warn("too many connections in handshake; closing", "remote", nc.RemoteAddr().String(),
+			"per_address", m.perAddress, "total", maxPendingInbound, "refused_so_far", n)
 	}
 }
 

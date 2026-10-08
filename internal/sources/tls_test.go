@@ -471,6 +471,9 @@ func TestTLSExpiryWhileQueueFull(t *testing.T) {
 	s := newTLSSetup(t, config.Source{Name: "a"}, config.Source{Name: "b"})
 	s.cfg.IdleTimeout = 10 * time.Second // the fakes send no heartbeats
 	s.cfg.EventQueue = 1
+	// SessionUp waits sources.LifecycleWait (5 s) for room: longer than
+	// a's certificate lasts.
+	s.cfg.HandshakeTimeout = 10 * time.Second
 	ln := listen(t)
 	m, err := sources.Start(context.Background(), sources.Options{Config: s.cfg, Listener: ln})
 	if err != nil {

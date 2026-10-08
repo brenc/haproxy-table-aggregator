@@ -28,7 +28,10 @@
 // A missing aggregate entry is never read as a zero rate: under the
 // frozen authority rule a missing key selects local protection, which
 // decides exactly as a zero aggregate would, because the aggregate limit
-// can only add denials to the local limit, which is always active.
+// can only add denials to the local limit, which is always active. For
+// the same reason a key whose rate is 0 and that is not published yet is
+// not published at all; a published key that falls to 0 is written as 0
+// until it retires.
 // Uncertain rates (an out-of-range counter age) are published and counted
 // in Stats. A source that lost history is not Ready while that loss could
 // change a rate (package snapshot, Recovery), so the lease is revoked
@@ -60,9 +63,36 @@
 // (it has decayed, or its entries have expired) is retired from the
 // output in batches, every RetireInterval: each batch costs every session
 // one full re-send under a new generation (output.Store.Retire).
+//
+// # Bounds
+//
+// A pass costs the keys it evaluates: the keys updated since the last
+// pass and those due (kept in a heap by due time), not a scan of every
+// key; keys are read from the snapshot store in batches of one consistent
+// view each, so the store's lock is held briefly. Only the first ready
+// pass after the roster was not ready, or after a source's state or
+// session changed, reevaluates every key; authority is already revoked
+// then, and returns only after that pass (and, if it outlasted the lease,
+// the next one). Phase 14 measured about 4 microseconds per key for such
+// a pass on its test machine, so at the default caps (262144 published
+// keys) authority returns a little over a second after the roster is
+// ready again.
+//
+// The output store bounds the published keys (output.StoreOptions
+// MaxKeys). A key that needs publishing and does not fit is not dropped
+// silently, and nothing live is evicted for it: it stays pending and the
+// lease is revoked (Stats.Capacity counts such passes), so every source
+// falls back to local protection rather than read a partial aggregate as
+// complete. Every other key is still decided in the same pass (decayed
+// published keys are written as 0), so zero-rate keys keep retiring every
+// RetireInterval, and later passes retry only the refused keys; authority
+// returns at the first pass that publishes every key that needs it,
+// normally the one after the retirement that makes room. Memory held for
+// a burst of keys is given back once they retire.
 package publish
 
 import (
+	"container/heap"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -87,6 +117,10 @@ const (
 	// DefaultCoalesce is the shortest time between two passes that new
 	// input triggers.
 	DefaultCoalesce = 5 * time.Millisecond
+	// evalBatch is how many keys one consistent snapshot read
+	// (aggregate.Rates) evaluates: it amortizes the roster over the
+	// batch while holding the snapshot store's lock only briefly.
+	evalBatch = 256
 )
 
 // ErrInvalid is wrapped by New's errors.
@@ -153,8 +187,14 @@ type Stats struct {
 	LastLease time.Time
 	// Passes counts evaluation passes; Evaluations counts key
 	// evaluations; Incomplete counts passes abandoned because a key's
-	// view was not complete.
-	Passes, Evaluations, Incomplete uint64
+	// view was not complete; Capacity counts passes abandoned because
+	// the output store refused a key that needed publishing
+	// (output.ErrCapacity): authority stays revoked until a pass
+	// publishes every key again.
+	Passes, Evaluations, Incomplete, Capacity uint64
+	// LastPass is how long the last pass took, and MaxPass the longest
+	// pass so far. A pass that outlasts the lease renews nothing.
+	LastPass, MaxPass time.Duration
 	// Published is the number of keys currently in the output, and
 	// Uncertain how many of them were Uncertain when last evaluated.
 	Published, Uncertain int
@@ -173,11 +213,46 @@ type Stats struct {
 
 // keyState is what the publisher last decided for one key.
 type keyState struct {
+	route     int
+	key       peermsg.Key
 	value     uint32
 	published bool // value is in the output store
 	saturated bool // the rate overflowed the slot
 	uncertain bool
 	due       time.Time // next evaluation without input; zero if none
+	index     int       // position in Publisher.due; -1 if not due
+}
+
+// dueHeap orders the keys that are due without input by due time
+// (container/heap), so that a pass costs the keys it evaluates rather
+// than a scan of every key.
+type dueHeap []*keyState
+
+func (h dueHeap) Len() int           { return len(h) }
+func (h dueHeap) Less(i, j int) bool { return h[i].due.Before(h[j].due) }
+
+func (h dueHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index, h[j].index = i, j
+}
+
+func (h *dueHeap) Push(x any) {
+	st, _ := x.(*keyState)
+	st.index = len(*h)
+	*h = append(*h, st)
+}
+
+func (h *dueHeap) Pop() any {
+	old := *h
+	n := len(old) - 1
+	st := old[n]
+	old[n] = nil
+	*h = old[:n]
+	st.index = -1
+	if c := cap(*h); c > 1024 && n < c/4 {
+		*h = append(dueHeap(nil), (*h)...)
+	}
+	return st
 }
 
 // Publisher evaluates and publishes aggregate rates. Create it with New,
@@ -203,6 +278,9 @@ type Publisher struct {
 
 	// Owned by the pass loop.
 	keys       []map[peermsg.Key]*keyState // by route
+	keysPeak   []int                       // by route: see retireIdle
+	due        dueHeap
+	counts     struct{ published, uncertain, saturated int }
 	wasReady   bool
 	sig        string
 	leased     bool
@@ -262,6 +340,7 @@ func New(opts Options) (*Publisher, error) {
 		p.routes = append(p.routes, r)
 		p.dirty = append(p.dirty, map[peermsg.Key]bool{})
 		p.keys = append(p.keys, map[peermsg.Key]*keyState{})
+		p.keysPeak = append(p.keysPeak, 0)
 	}
 	return p, nil
 }
@@ -375,35 +454,57 @@ func (p *Publisher) Pass() time.Time {
 	p.sig = sig
 
 	nextRenew := wall.Add(p.renew)
+	defer p.timePass(wall)
 	if !roster.Ready {
 		p.notReady(fmt.Sprint(len(roster.NotReady()), " source(s) not ready"))
 		return nextRenew
 	}
 	for i, r := range p.routes {
-		todo := dirty[i]
 		if all {
 			for _, k := range p.snap.Keys(r.Input) {
-				todo[k] = true
+				dirty[i][k] = true
 			}
 			for k := range p.keys[i] {
-				todo[k] = true
-			}
-		}
-		for k, st := range p.keys[i] {
-			if !st.due.IsZero() && !st.due.After(now) {
-				todo[k] = true
-			}
-		}
-		for k := range todo {
-			if !p.evaluate(i, k) {
-				p.requeue(dirty)
-				p.notReady("a key's view was incomplete")
-				p.update(func(s *Stats) { s.Incomplete++ })
-				return nextRenew
+				dirty[i][k] = true
 			}
 		}
 	}
+	for len(p.due) > 0 && !p.due[0].due.After(now) {
+		st, _ := heap.Pop(&p.due).(*keyState)
+		dirty[st.route][st.key] = true
+	}
+	refused := false
+	for i := range p.routes {
+		switch p.evaluateAll(i, dirty[i]) {
+		case evaluated:
+		case incomplete:
+			p.requeue(dirty)
+			p.notReady("a key's view was incomplete")
+			p.update(func(s *Stats) { s.Incomplete++ })
+			return nextRenew
+		case overCapacity:
+			refused = true
+		}
+	}
+	// Every key was decided except those the output refused, which stay
+	// dirty: the pass covered its whole set, so the next one is
+	// incremental even if this one was full.
 	p.wasReady = true
+	if refused {
+		// Every key that needs publishing must be published before
+		// authority returns; until then the published set is partial.
+		// The other keys hold their current values (decayed ones are
+		// written as 0), so idle keys retire on schedule and make room;
+		// the next passes retry only the refused keys.
+		p.requeue(dirty)
+		if wall.Sub(p.lastRetire) >= p.retire {
+			p.retireIdle()
+			p.lastRetire = wall
+		}
+		p.revoke(fmt.Sprintf("published key capacity %d reached", p.out.MaxKeys()))
+		p.update(func(s *Stats) { s.Capacity++ })
+		return nextRenew
+	}
 	if !p.leased || !wall.Before(p.lastLease.Add(p.renew)) {
 		p.setLease(wall)
 	}
@@ -416,44 +517,102 @@ func (p *Publisher) Pass() time.Time {
 	if r := p.lastRetire.Add(p.retire); r.Before(next) {
 		next = r
 	}
-	if d, ok := p.nextDue(); ok {
+	if len(p.due) > 0 {
 		// Due times are on the snapshot clock; convert by offset.
-		if w := wall.Add(d.Sub(now)); w.Before(next) {
+		if w := wall.Add(p.due[0].due.Sub(now)); w.Before(next) {
 			next = w
 		}
 	}
 	return next
 }
 
-// evaluate reevaluates key k of route i and publishes the result. It
-// returns false if the key's view was incomplete: the roster stopped
-// being ready during the pass.
-func (p *Publisher) evaluate(i int, k peermsg.Key) bool {
+// timePass records how long the pass that started at wall took.
+func (p *Publisher) timePass(wall time.Time) {
+	d := time.Since(wall)
+	p.update(func(s *Stats) { s.LastPass, s.MaxPass = d, max(s.MaxPass, d) })
+}
+
+// outcome is how evaluating a route's keys ended.
+type outcome uint8
+
+const (
+	evaluated outcome = iota
+	incomplete
+	overCapacity
+)
+
+// evaluateAll reevaluates the keys in todo of route i, in batches read
+// in one consistent view each, and publishes the results. It removes each
+// key it has decided from todo, so that what remains is what still needs
+// evaluating. It stops at once on an incomplete view; a key the output
+// store refuses stays in todo while the others are decided, and the
+// result is then overCapacity.
+func (p *Publisher) evaluateAll(i int, todo map[peermsg.Key]bool) outcome {
+	batch := make([]peermsg.Key, 0, min(len(todo), evalBatch))
+	result := evaluated
+	flush := func() bool {
+		totals, errs, err := aggregate.Rates(p.snap, p.routes[i].Input, batch)
+		for j, k := range batch {
+			var o outcome
+			if err != nil {
+				o = p.decide(i, k, aggregate.RateTotal{}, err)
+			} else {
+				o = p.decide(i, k, totals[j], errs[j])
+			}
+			switch o {
+			case incomplete:
+				result = incomplete
+				return false
+			case overCapacity:
+				result = overCapacity
+			case evaluated:
+				delete(todo, k)
+			}
+		}
+		batch = batch[:0]
+		return true
+	}
+	for k := range todo {
+		if batch = append(batch, k); len(batch) == evalBatch && !flush() {
+			return result
+		}
+	}
+	if len(batch) > 0 {
+		flush()
+	}
+	return result
+}
+
+// decide publishes the evaluation rt (or its error err) of key k of
+// route i. It reports incomplete if the key's view was incomplete (the
+// roster stopped being ready during the pass), and overCapacity if the
+// output store refused a key that needed publishing.
+func (p *Publisher) decide(i int, k peermsg.Key, rt aggregate.RateTotal, err error) outcome {
 	r := p.routes[i]
-	rt, err := aggregate.Rate(p.snap, r.Input, k)
 	p.update(func(s *Stats) { s.Evaluations++ })
 	st := p.keys[i][k]
 	if st == nil {
-		st = &keyState{}
+		st = &keyState{route: i, key: k, index: -1}
 		p.keys[i][k] = st
+		p.keysPeak[i] = max(p.keysPeak[i], len(p.keys[i]))
 	}
+	p.account(st, -1)
+	defer p.account(st, 1)
 	if err != nil {
 		// A table or period error: no value can be certified.
 		p.withdraw(r, k, st)
-		st.due = time.Time{}
+		p.setDue(st, time.Time{})
 		p.update(func(s *Stats) { s.Errors++; s.LastError = err.Error() })
 		p.log.Warn("aggregate rate not evaluated; key withdrawn", "table", r.Input, "key", k, "err", err)
-		return true
+		return evaluated
 	}
-	st.due = time.Time{}
-	if d, ok := p.cad.Due(rt); ok {
-		st.due = d
-	}
+	due, _ := p.cad.Due(rt)
+	p.setDue(st, due)
 	v, err := rt.Authoritative()
 	saturated := false
 	switch {
 	case errors.Is(err, aggregate.ErrIncomplete):
-		return false
+		return incomplete
 	case errors.Is(err, aggregate.ErrOverflow):
 		v, saturated = math.MaxUint32, true
 		if !st.saturated {
@@ -464,19 +623,60 @@ func (p *Publisher) evaluate(i int, k peermsg.Key) bool {
 	case err != nil:
 		p.withdraw(r, k, st)
 		p.update(func(s *Stats) { s.Errors++; s.LastError = err.Error() })
-		return true
+		return evaluated
+	}
+	if v == 0 && !st.published {
+		// A missing key decides exactly as a zero aggregate (see the
+		// package documentation), so a zero needs no entry, and takes
+		// none of the published key capacity.
+		st.value, st.saturated, st.uncertain = 0, false, rt.Uncertain
+		return evaluated
 	}
 	if serr := p.out.Set(r.Output, k, output.AggregateValues(v)); serr != nil {
+		if errors.Is(serr, output.ErrCapacity) {
+			return overCapacity
+		}
 		// Unreachable: New checked the route and the values are valid.
 		p.withdraw(r, k, st)
 		p.update(func(s *Stats) { s.Errors++; s.LastError = serr.Error() })
-		return true
+		return evaluated
 	}
 	st.value, st.published, st.saturated, st.uncertain = v, true, saturated, rt.Uncertain
-	return true
+	return evaluated
 }
 
-// withdraw removes k from the output at once, if published.
+// setDue schedules st's next evaluation without input at due, or none if
+// due is zero.
+func (p *Publisher) setDue(st *keyState, due time.Time) {
+	st.due = due
+	switch {
+	case due.IsZero() && st.index >= 0:
+		heap.Remove(&p.due, st.index)
+	case due.IsZero():
+	case st.index >= 0:
+		heap.Fix(&p.due, st.index)
+	default:
+		heap.Push(&p.due, st)
+	}
+}
+
+// account adds (sign 1) or removes (sign -1) st's part in the published
+// key counts that Stats reports.
+func (p *Publisher) account(st *keyState, sign int) {
+	if !st.published {
+		return
+	}
+	p.counts.published += sign
+	if st.uncertain {
+		p.counts.uncertain += sign
+	}
+	if st.saturated {
+		p.counts.saturated += sign
+	}
+}
+
+// withdraw removes k from the output at once, if published. Callers
+// account for st.
 func (p *Publisher) withdraw(r Route, k peermsg.Key, st *keyState) {
 	if !st.published {
 		return
@@ -502,8 +702,19 @@ func (p *Publisher) retireIdle() {
 			}
 			if st.published {
 				batch[r.Output] = append(batch[r.Output], k)
+				p.account(st, -1)
+				st.published = false
 			}
 			delete(p.keys[i], k)
+		}
+		// Go maps keep their peak size: rebuild one that is mostly
+		// empty, so a burst of keys gives its memory back once retired.
+		if p.keysPeak[i] >= 1024 && len(p.keys[i]) < p.keysPeak[i]/4 {
+			m := make(map[peermsg.Key]*keyState, len(p.keys[i]))
+			for k, st := range p.keys[i] {
+				m[k] = st
+			}
+			p.keys[i], p.keysPeak[i] = m, len(m)
 		}
 	}
 	if len(batch) == 0 {
@@ -518,19 +729,6 @@ func (p *Publisher) retireIdle() {
 		}
 		p.update(func(s *Stats) { s.Retired += n })
 	}
-}
-
-func (p *Publisher) nextDue() (time.Time, bool) {
-	var next time.Time
-	found := false
-	for i := range p.routes {
-		for _, st := range p.keys[i] {
-			if !st.due.IsZero() && (!found || st.due.Before(next)) {
-				next, found = st.due, true
-			}
-		}
-	}
-	return next, found
 }
 
 // requeue returns the pass's dirty keys to the next pass.
@@ -562,6 +760,12 @@ func (p *Publisher) setLease(wall time.Time) {
 // next ready pass reevaluate every key.
 func (p *Publisher) notReady(why string) {
 	p.wasReady = false
+	p.revoke(why)
+}
+
+// revoke revokes a held lease once. Unlike notReady it leaves the next
+// pass incremental: every key evaluated so far holds its current value.
+func (p *Publisher) revoke(why string) {
 	if p.leased {
 		p.out.Revoke()
 		p.leased = false
@@ -572,21 +776,8 @@ func (p *Publisher) notReady(why string) {
 }
 
 func (p *Publisher) publishStats() {
-	published, uncertain, saturated := 0, 0, 0
-	for i := range p.routes {
-		for _, st := range p.keys[i] {
-			if st.published {
-				published++
-				if st.uncertain {
-					uncertain++
-				}
-			}
-			if st.published && st.saturated {
-				saturated++
-			}
-		}
-	}
-	p.update(func(s *Stats) { s.Published, s.Uncertain, s.Saturated = published, uncertain, saturated })
+	c := p.counts
+	p.update(func(s *Stats) { s.Published, s.Uncertain, s.Saturated = c.published, c.uncertain, c.saturated })
 }
 
 // signature identifies every source's state and session, so a pass can

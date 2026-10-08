@@ -84,7 +84,7 @@ func TestRenderConfig(t *testing.T) {
 	cfg, err := renderConfig(configParams{
 		Node: "a", Socket: "/tmp/x/a.sock", LabBind: "fd@3",
 		ProdBinds: []string{"fd@4", "fd@5"}, ProxyBind: "fd@6", Responder: "127.0.0.1:9",
-		PeriodMS: "10000", ExpireMS: "30000",
+		PeriodMS: "10000", ExpireMS: "30000", LabSize: "1k",
 		LabTable: LabTable, ProdTable: ProdTable, ProxyTable: ProxyTable, ClientHdr: ClientHeader,
 		NodeHdr: NodeHeader, ListenerHdr: ListenerHeader, KeyHdr: KeyHeader,
 		LookupHdr: LookupHeader,

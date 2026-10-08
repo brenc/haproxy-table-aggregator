@@ -146,6 +146,16 @@ func (h *harness) set(src string, session uint64, k peermsg.Key, cnt uint32) {
 	h.must(src, session, h.upd(inTable, 1, k, cnt))
 }
 
+// setIdle applies an ordinary update of t_in whose rate counter is
+// empty, so a later lower count loses no rate history.
+// It belongs to session 1.
+func (h *harness) setIdle(src string, k peermsg.Key, cnt uint32) {
+	h.t.Helper()
+	u := h.upd(inTable, 1, k, cnt)
+	u.Update.Values[1].Freq = peermsg.FreqCounter{}
+	h.must(src, 1, u)
+}
+
 // teach applies a timed update of t_in, as a resync replay sends it.
 func (h *harness) teach(src string, session uint64, k peermsg.Key, cnt uint32, remaining peermsg.Millis) {
 	h.t.Helper()
@@ -393,11 +403,11 @@ func TestDecreaseAndBoundary(t *testing.T) {
 	k := key(t, "2001:db8::")
 	h.sync("a")
 	h.sync("b")
-	h.set("b", 1, k, 20)
+	h.setIdle("b", k, 20)
 
-	h.set("a", 1, k, math.MaxUint32-1)
+	h.setIdle("a", k, math.MaxUint32-1)
 	h.want(k, math.MaxUint32+19, true)
-	h.set("a", 1, k, math.MaxUint32)
+	h.setIdle("a", k, math.MaxUint32)
 	tot := h.want(k, math.MaxUint32+20, true)
 	if tot.Uncertain {
 		t.Fatalf("boundary value reported uncertain: %+v", tot)
@@ -406,9 +416,12 @@ func TestDecreaseAndBoundary(t *testing.T) {
 		t.Fatalf("narrowing %d: %v, want ErrOverflow", tot.Sum, err)
 	}
 
-	// One more request at the source wraps HAProxy's counter to 0.
+	// One more request at the source wraps HAProxy's counter to 0. The
+	// counts here carry no rate history, so the decrease loses none
+	// and the source stays Ready (a decrease that drops live rate
+	// history degrades it: TestDecreaseWithinSession).
 	h.clock.Advance(time.Second)
-	h.set("a", 1, k, 0)
+	h.setIdle("a", k, 0)
 	tot = h.want(k, 20, true)
 	c := contribution(t, tot, "a")
 	want := snapshot.Decrease{From: math.MaxUint32, To: 0, FromSession: 1, ToSession: 1, At: h.clock.Now()}
@@ -419,13 +432,13 @@ func TestDecreaseAndBoundary(t *testing.T) {
 		t.Fatalf("narrowing 20: %d, %v", v, err)
 	}
 	// Counting resumes from the wrapped value; the entry stays uncertain.
-	h.set("a", 1, k, 5)
+	h.setIdle("a", k, 5)
 	if tot = h.want(k, 25, true); !tot.Uncertain {
 		t.Fatalf("continuity restored by an increase: %+v", tot)
 	}
 
 	// A reset in the same session (runtime API "set table") on b.
-	h.set("b", 1, k, 3)
+	h.setIdle("b", k, 3)
 	tot = h.want(k, 8, true)
 	if c = contribution(t, tot, "b"); c.Decreases != 1 || c.LastDecrease.From != 20 || c.LastDecrease.To != 3 {
 		t.Fatalf("reset: %+v", c)
@@ -447,7 +460,9 @@ func TestDecreaseAndBoundary(t *testing.T) {
 		c.LastDecrease.ToSession != 2 || c.State != snapshot.Degraded || c.Counted || !c.HistoryLost {
 		t.Fatalf("recreation in a later session: %+v", c)
 	}
-	if r, _ := h.s.Source("a"); r.Decreases != 2 || r.Loss.Recreated != 1 || r.Loss.Absent != 0 {
+	// Both decreases of a lost counts: the wrap in session 1 and the
+	// recreation in session 2.
+	if r, _ := h.s.Source("a"); r.Decreases != 2 || r.Loss.Recreated != 2 || r.Loss.Absent != 0 {
 		t.Fatalf("source a decreases %d, loss %+v", r.Decreases, r.Loss)
 	}
 	h.clock.Advance(20100 * time.Millisecond) // past 2P+1 ms after session 2 came up
@@ -575,7 +590,7 @@ func TestRandomTraces(t *testing.T) {
 	}
 	var dupUps, staleEvents, rejected, degradedRetained, uncertainComplete, nonzero2, nonzeroRates int
 	var absent, recreated, lossDegraded uint64
-	for seed := range uint64(40) {
+	for seed := range uint64(80) {
 		rng := rand.New(rand.NewPCG(seed, 8))
 		// Capacity 4 of the 6 key/table slots, so new keys are refused.
 		h := newHarness(t, 4, srcs...)

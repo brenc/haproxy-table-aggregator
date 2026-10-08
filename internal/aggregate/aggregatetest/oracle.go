@@ -44,10 +44,13 @@ import (
 // arriving while the source holds Capacity or more unexpired values first
 // drops every earlier-session value in every table. A dropped value that
 // would have outlived the drop by more than Grace, and a value replaced
-// by a lower count from a later session, are lost history: the source is
-// not ready until each such value's reference rate reading would have
-// stayed 0 or the value would have expired, whichever is first, and its
-// counted values are uncertain until the latest such value's deadline.
+// by a lower count (from a later session, or within one: an eviction and
+// recreation at the source, a reset, or a wrap; phase 14), are lost
+// history: the source is not ready until each such value's reference
+// rate reading would have stayed 0 or the value would have expired,
+// whichever is first (for a loss spanning sessions, also not before two
+// periods after the current session came up), and its counted values are
+// uncertain until the latest such value's deadline.
 //
 // Refusals: a refused event of the current session faults the source
 // until a finished resync (a refused definition of a configured table
@@ -320,7 +323,7 @@ func (s *source) drop(o *Oracle, at time.Time, in func(table string) bool) {
 			if v.session < s.session {
 				delete(vals, k)
 				if at.Before(v.deadline) {
-					s.lose(o, table, v, at)
+					s.lose(o, table, v, at, true)
 				}
 			}
 		}
@@ -328,28 +331,39 @@ func (s *source) drop(o *Oracle, at time.Time, in func(table string) bool) {
 }
 
 // lose records v of table as lost history detected at at.
-func (s *source) lose(o *Oracle, table string, v value, at time.Time) {
+func (s *source) lose(o *Oracle, table string, v value, at time.Time, spans bool) {
 	if !v.deadline.After(at.Add(o.Grace)) {
 		return
 	}
 	if v.deadline.After(s.countUntil) {
 		s.countUntil = v.deadline
 	}
-	// The first age from which the reference reading stays 0: one past
-	// the last non-zero age up to two periods (it is 0 beyond).
+	// The first age from which the reference reading stays 0 (it is 0
+	// beyond two periods). The reading never rises with age, so that is
+	// the first age, from the reported one, at which it reads 0: found
+	// by bisection, since each reading is exact rational arithmetic.
 	p := o.Periods[table]
 	age := uint64(v.rate.Age)
-	zeroAge := age
-	for a := 2*uint64(p) + 1; a > age; a-- {
-		if ratetest.Read(v.rate.Curr, v.rate.Prev, p, a-1) > 0 {
-			zeroAge = a
-			break
+	lo, hi := age, max(age, 2*uint64(p)+1)
+	for lo < hi {
+		if mid := lo + (hi-lo)/2; ratetest.Read(v.rate.Curr, v.rate.Prev, p, mid) > 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
 		}
 	}
+	zeroAge := lo
 	//nolint:gosec // G115: zeroAge - age <= 2p+1 < 2^33 ms.
 	zero := v.received.Add(time.Duration(zeroAge-age) * time.Millisecond)
 	if v.deadline.Before(zero) {
 		zero = v.deadline
+	}
+	if !spans {
+		// Within one session the last report is all that was lost.
+		if zero.After(at) && zero.After(s.rateUntil) {
+			s.rateUntil = zero
+		}
+		return
 	}
 	// Events the source may have counted unreported, up to the moment
 	// the current session came up, each weigh for at most two periods,
@@ -412,8 +426,8 @@ func (s *source) update(o *Oracle, session uint64, b peersession.EntryUpdated) {
 	had = had && u.Received.Before(old.deadline)
 	if had {
 		v.lowered = old.lowered || count < old.count
-		if count < old.count && old.session < session {
-			s.lose(o, b.Table, old, u.Received)
+		if count < old.count {
+			s.lose(o, b.Table, old, u.Received, old.session < session)
 		}
 	} else if o.Capacity > 0 && s.live(u.Received) >= o.Capacity {
 		s.drop(o, u.Received, func(string) bool { return true })

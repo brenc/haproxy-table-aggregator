@@ -43,7 +43,7 @@ func TestExampleAndDefaults(t *testing.T) {
 		c.ReconnectMax != config.DefaultReconnectMax || c.EventQueue != config.DefaultEventQueue ||
 		c.EventTimeout != config.DefaultEventTimeout || c.MaxSessionTables != config.DefaultMaxSessionTables ||
 		!c.RequestResync || c.HealthTimeout != config.DefaultHealthTimeout ||
-		c.MaxSourceEntries != config.DefaultMaxSourceEntries {
+		c.MaxSourceEntries != config.DefaultMaxSourceEntries || c.MaxPublishedKeys != output.DefaultMaxKeys {
 		t.Fatalf("defaults not applied: %+v", c)
 	}
 	if s, ok := c.Source("b"); !ok || s.Address == "" {
@@ -154,6 +154,11 @@ func TestInvalid(t *testing.T) {
 		"long health timeout":      addField(`"health_timeout": "9s"`),
 		"no source entries":        addField(`"max_source_entries": 0`),
 		"too many source entries":  addField(`"max_source_entries": 4194305`),
+		// 3 sources x 2^22 entries, above config.MaxTotalEntries (2^23).
+		"too many entries in all": strings.Replace(addField(`"max_source_entries": 4194304`), `{"name": "a"},`,
+			`{"name": "a"}, {"name": "c"},`, 1),
+		"no published keys":       addField(`"max_published_keys": 0`),
+		"too many published keys": addField(`"max_published_keys": 1048577`),
 		"more inputs than session": edit(`[{"name": "lab_in", "period": "10s"}]`,
 			`[{"name": "x", "period": "1s"}, {"name": "y", "period": "1s"}], "max_session_tables": 1`),
 	}
@@ -185,7 +190,7 @@ func TestValidVariants(t *testing.T) {
 		"no outputs": strings.Split(example, ",\n  \"outputs\"")[0] + "\n}",
 		"timing set": strings.Replace(strings.Split(example, ",\n  \"outputs\"")[0]+"\n}", `"local_peer": "agg",`,
 			`"local_peer": "agg", "heartbeat": "1s", "idle_timeout": "4s", "event_timeout": "500ms", "request_resync": true, `+
-				`"health_timeout": "4s", "max_source_entries": 10,`, 1),
+				`"health_timeout": "4s", "max_source_entries": 10, "max_published_keys": 7,`, 1),
 	}
 	for name, doc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -194,7 +199,7 @@ func TestValidVariants(t *testing.T) {
 				t.Fatal(err)
 			}
 			if name == "timing set" && (c.Heartbeat != time.Second || !c.RequestResync ||
-				c.HealthTimeout != 4*time.Second || c.MaxSourceEntries != 10) {
+				c.HealthTimeout != 4*time.Second || c.MaxSourceEntries != 10 || c.MaxPublishedKeys != 7) {
 				t.Fatalf("%+v", c)
 			}
 			if name == "no outputs" && len(c.Outputs) != 0 {

@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/brenc/haproxy-table-aggregator/internal/config"
 	"github.com/brenc/haproxy-table-aggregator/internal/lab"
 	"github.com/brenc/haproxy-table-aggregator/internal/lab/labtest"
 	"github.com/brenc/haproxy-table-aggregator/internal/peermsg"
@@ -524,5 +525,40 @@ func TestSignalledDuringStartup(t *testing.T) {
 	err := runWith(ctx, []string{"-config", cfg}, &out, &errOut, hooks{ready: func(*daemon) { started = true }})
 	if err != nil || started || out.String() != "" {
 		t.Fatalf("run: %v, started %v, output %q", err, started, out.String())
+	}
+}
+
+// TestBoundsValidatedBeforeListening checks that an out-of-range resource
+// bound is refused as a configuration error before the daemon opens its
+// listener: the configured port stays free.
+func TestBoundsValidatedBeforeListening(t *testing.T) {
+	var lc net.ListenConfig
+	probe, err := lc.Listen(context.Background(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := probe.Addr().String()
+	_ = probe.Close()
+	for name, bound := range map[string]string{
+		"published keys":   `"max_published_keys": 1048577`,
+		"entries in total": `"max_source_entries": 4194304`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := writeConfig(t, `{"local_peer": "agg", "insecure_plaintext_loopback_lab": true, `+bound+`,
+				"listen": "`+addr+`", "sources": [{"name": "a"}, {"name": "b"}, {"name": "c"}],
+				"tables": [{"name": "t", "period": "1s"}]}`)
+			started := false
+			var out, errOut syncBuffer
+			err := runWith(context.Background(), []string{"-config", cfg}, &out, &errOut,
+				hooks{ready: func(*daemon) { started = true }})
+			if !errors.Is(err, config.ErrInvalid) || started {
+				t.Fatalf("run: %v, started %v", err, started)
+			}
+			ln, err := lc.Listen(context.Background(), "tcp4", addr)
+			if err != nil {
+				t.Fatalf("the configured address was taken: %v", err)
+			}
+			_ = ln.Close()
+		})
 	}
 }

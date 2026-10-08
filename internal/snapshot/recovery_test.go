@@ -8,6 +8,7 @@ import (
 
 	"github.com/brenc/haproxy-table-aggregator/internal/peermsg"
 	"github.com/brenc/haproxy-table-aggregator/internal/peersession"
+	"github.com/brenc/haproxy-table-aggregator/internal/rate"
 	"github.com/brenc/haproxy-table-aggregator/internal/snapshot"
 )
 
@@ -401,14 +402,44 @@ func TestLossDetectionLimits(t *testing.T) {
 		}
 		h.wantCount("a", k, 1)
 	})
-	t.Run("lower within a session is not a session loss", func(t *testing.T) {
+	t.Run("lower within a session without rate history", func(t *testing.T) {
+		// An idle entry evicted and recreated (or reset, or wrapped):
+		// its count is lost, but no rate it could still change.
+		h := newHarness(t, 16, "a")
+		h.sync("a", 1)
+		h.must("a", 1, h.idle(1, k, 5))
+		h.must("a", 1, h.upd(2, k, 1))
+		r := h.wantState("a", snapshot.Ready)
+		if r.Loss.Recreated != 1 || r.Decreases != 1 || !r.Loss.RateUntil.IsZero() ||
+			r.Loss.CountUntil != h.clock.Now().Add(expiry.Duration()) {
+			t.Fatalf("%+v", r)
+		}
+	})
+	t.Run("lower within a session drops rate history", func(t *testing.T) {
+		// Phase 14: an entry evicted at the source (LRU at a full
+		// table, or a runtime clear) while its rate was live, then
+		// recreated by traffic in the same session. The source is
+		// degraded until the lost estimate would have reached 0; with
+		// no session gap, nothing unreported is assumed.
 		h := newHarness(t, 16, "a")
 		h.sync("a", 1)
 		h.must("a", 1, h.upd(1, k, 5))
-		h.must("a", 1, h.upd(2, k, 0)) // a wrap or runtime reset
-		if r := h.wantState("a", snapshot.Ready); r.Loss.Recreated != 0 || r.Decreases != 1 {
-			t.Fatalf("%+v", r)
+		last := h.clock.Now()
+		h.clock.Advance(3 * time.Second)
+		h.s.Observe("a", 1, h.clock.Now())
+		h.must("a", 1, h.upd(2, k, 1))
+		r := h.wantState("a", snapshot.Degraded)
+		e := h.upd(1, k, 5).Update.Values[1].Freq
+		want := rate.Counter{Value: e, Period: period, Received: last}.ZeroAt()
+		if r.Loss.Recreated != 1 || r.Loss.Absent != 0 || !r.Loss.RateUntil.Equal(want) {
+			t.Fatalf("%+v; want rate until %v", r.Loss, want.Sub(last))
 		}
+		h.clock.Advance(want.Sub(h.clock.Now()) - time.Millisecond)
+		h.s.Observe("a", 1, h.clock.Now())
+		h.wantState("a", snapshot.Degraded)
+		h.clock.Advance(time.Millisecond)
+		h.wantState("a", snapshot.Ready)
+		h.wantCount("a", k, 1)
 	})
 	t.Run("expired here before the reconnect", func(t *testing.T) {
 		h := newHarness(t, 16, "a")

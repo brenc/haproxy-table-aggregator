@@ -114,21 +114,51 @@ func Rate(store *snapshot.Store, table string, key peermsg.Key) (RateTotal, erro
 	if !ok {
 		return RateTotal{}, fmt.Errorf("%w: %q", ErrUnknownTable, table)
 	}
-	return sumRates(table, key, spec.Period, roster, entries)
+	return sumRates(table, key, spec.Period, roster, entries, nil)
 }
 
-func sumRates(table string, key peermsg.Key, period peermsg.Millis, roster snapshot.Roster,
-	entries []snapshot.Contribution,
-) (RateTotal, error) {
-	byName := make(map[string]snapshot.Entry, len(entries))
-	for _, c := range entries {
-		byName[c.Source] = c.Entry
+// Rates is Rate for several keys, read in one consistent view
+// (snapshot.Store.KeyViews): totals[i] and errs[i] are keys[i]'s result
+// and per-key error, as Rate would return them at that view's moment. It
+// returns an error, and no results, for a table Rate would refuse
+// whatever the key.
+func Rates(store *snapshot.Store, table string, keys []peermsg.Key) (totals []RateTotal, errs []error, err error) {
+	spec, ok := store.Table(table)
+	if !ok {
+		return nil, nil, fmt.Errorf("%w: %q", ErrUnknownTable, table)
 	}
+	if err := rate.CheckPeriod(spec.Period); err != nil {
+		return nil, nil, fmt.Errorf("table %s: %w", table, err)
+	}
+	roster, entries, ok := store.KeyViews(table, keys)
+	if !ok {
+		return nil, nil, fmt.Errorf("%w: %q", ErrUnknownTable, table)
+	}
+	totals, errs = make([]RateTotal, len(keys)), make([]error, len(keys))
+	n := len(roster.Sources)
+	backing := make([]RateContribution, len(keys)*n)
+	for i, k := range keys {
+		totals[i], errs[i] = sumRates(table, k, spec.Period, roster, entries[i], backing[i*n:i*n:(i+1)*n])
+	}
+	return totals, errs, nil
+}
+
+// sumRates sums one key's contributions; entries are in roster order, as
+// the store returns them. The result's Sources are appended to sources,
+// which may be nil.
+func sumRates(table string, key peermsg.Key, period peermsg.Millis, roster snapshot.Roster,
+	entries []snapshot.Contribution, sources []RateContribution,
+) (RateTotal, error) {
 	at := roster.At
-	r := RateTotal{Table: table, Key: key, Period: period, At: at, Complete: roster.Ready}
+	r := RateTotal{Table: table, Key: key, Period: period, At: at, Complete: roster.Ready, Sources: sources}
 	for _, src := range roster.Sources {
 		c := RateContribution{Source: src.Name, State: src.State, Reason: src.Reason}
-		if e, ok := byName[src.Name]; ok {
+		var e snapshot.Entry
+		found := false
+		if len(entries) > 0 && entries[0].Source == src.Name {
+			e, found, entries = entries[0].Entry, true, entries[1:]
+		}
+		if found {
 			if e.Period != period {
 				return RateTotal{}, fmt.Errorf("table %s key %v source %s: %w: entry period %v, table period %v",
 					table, key, src.Name, rate.ErrPeriod, e.Period, period)

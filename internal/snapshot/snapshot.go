@@ -44,8 +44,14 @@
 //     recorded on the entry (Entry.Decreases, Entry.LastDecrease): a
 //     reset, a recreation at the source, and a 32-bit wrap look alike
 //     on the wire, so no delta is ever inferred from absolute values.
+//     The history the lower value replaced is recorded as lost (see
+//     Recovery).
 //   - Expired entries are invisible to every read at once and removed by
-//     Expire (or any roster report); no new input is needed.
+//     Expire (or any roster report); no new input is needed. Each source
+//     keeps its entries in a heap by deadline, so expiry costs O(log n)
+//     per entry that expires and nothing for the others, NextDeadline
+//     and a roster report cost nothing per entry, and maps and heaps
+//     emptied by expiry give their memory back.
 //   - Entries of a disconnected or syncing source are retained until they
 //     expire or are reconciled (see Recovery); each entry records the
 //     session that delivered it. They are never counted as current
@@ -119,22 +125,24 @@
 // conservatively recorded as lost history below.
 //
 // Lost history: a released entry that had not expired here (beyond
-// LossGrace), and an entry that a later session reports with a lower
-// count, mean the source discarded history it held when the earlier
-// session reported it: a cold restart, a failed reload handover, an
-// eviction or runtime clear, or (for a lower count) a reset or recreation.
+// LossGrace), and an entry that any session, a later one or the same
+// one, reports with a lower count, mean the source discarded history it
+// held when it was last reported: a cold restart, a failed reload
+// handover, an eviction or runtime clear, or (for a lower count) a reset,
+// a recreation, or a 32-bit wrap.
 // The store records that (SourceReport.Loss) and keeps the source
 // Degraded while the lost history could still weigh in the source's
 // native rate (Loss.RateUntil), since until then the aggregate rate lacks
 // requests that the source counted; it does not call that history
-// recovered. That is the later of two bounds: when the entry's last
-// reported estimate would have reached 0 (or the entry expired), and,
-// because no session reported the entry between its session's end and
-// the current session's start, two rate periods (capped at the table
-// expiry) after the current session came up, the last moment the source
-// may have counted unreported events into it. Count totals miss the lost
-// counts until the later of the entry's deadline and the table expiry
-// after that moment (Loss.CountUntil).
+// recovered. That is when the entry's last reported estimate would have
+// reached 0 (or the entry expired); and, for a loss detected in a later
+// session, because no session reported the entry between its session's
+// end and the current session's start, also not before two rate periods
+// (capped at the table expiry) after the current session came up, the
+// last moment the source may have counted unreported events into it.
+// Count totals miss the lost counts until the entry's deadline (for a
+// later session, the later of that and the table expiry after it came
+// up; Loss.CountUntil).
 //
 // Detection limits: the wire carries no source epoch, and a process ID
 // change is not evidence either way, so only these comparisons with what
@@ -143,19 +151,29 @@
 // or once the entry expired here); a key recreated at the source at or
 // above its earlier count with a fresh rate counter; and a source that
 // restarts empty while no key was live. A 32-bit counter wrap between
-// sessions, and an operator's runtime reset, are indistinguishable from a
-// loss and are reported as one. An entry evicted at the source during a
+// sessions or within one, and an operator's runtime reset, are
+// indistinguishable from a loss and are reported as one.
+//
+// Source eviction (phase 14): an entry evicted at the source during a
 // session (LRU eviction at a full table, or a runtime clear) is not
 // reported by the wire at all. If the key sees no further traffic, the
-// entry stays counted here until its local deadline (an overstatement,
-// which only adds denials) and is reported lost at the next finished
-// resync. If traffic recreates the key in the same session, the
-// recreated entry's update replaces the retained one: a lower count is
-// recorded only as a decrease (Entry.Decreases), its lost history,
-// rate included, is dropped without degrading the source, and the
-// aggregate understates until that history would have decayed. Within a
-// session that is indistinguishable from a reset or a 32-bit wrap; phase
-// 14 owns source-side eviction and recreation.
+// entry stays counted here until its local deadline, at most the table
+// expiry after its last update (an overstatement, which only adds
+// denials), and is reported lost at the next finished resync. If traffic
+// recreates the key in the same session, the recreated entry's lower
+// count reveals the eviction: the replaced history is recorded as lost
+// and the source is Degraded until its last reported estimate would have
+// reached 0, so the aggregate never certifies a rate that lacks it. An
+// evicted entry whose rate had already decayed (HAProxy evicts the least
+// recently used entries) degrades nothing. A source table smaller than
+// the set of keys live at the source (in the last two rate periods)
+// evicts live keys continually, so traffic keeps recreating them and the
+// source stays Degraded, and the roster without aggregate authority, for
+// as long as that lasts: size each input table for its live key set.
+// Undetectable within a session:
+// a key recreated at or above its stored count, and events counted into
+// the evicted entry after its last update was sent, which only the
+// update delay separates from the eviction.
 package snapshot
 
 import (
@@ -388,8 +406,9 @@ type Loss struct {
 	// although they had not expired here (beyond LossGrace), including
 	// those released at capacity.
 	Absent uint64
-	// Recreated counts entries a later session reported with a lower
-	// count than the earlier session's.
+	// Recreated counts entries reported with a lower count than the
+	// stored one, by a later session or within the same session (an
+	// eviction or runtime clear and recreation, a reset, or a wrap).
 	Recreated uint64
 	// Session and At are the session and time of the last detection.
 	Session uint64

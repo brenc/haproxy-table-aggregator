@@ -17,6 +17,23 @@ import (
 // arguments.
 var ErrInvalid = errors.New("output: invalid")
 
+// ErrCapacity is returned by Set for a new key that would take the
+// aggregate tables beyond StoreOptions.MaxKeys. The store is unchanged.
+var ErrCapacity = errors.New("output: published key capacity reached")
+
+// Key capacity bounds. A teach sends every entry in one go (package
+// peersession queues it whole), so MaxMaxKeys entries, at most
+// MaxUpdateLen bytes each, must fit a session's hard backlog with room
+// to spare; package peersession tests that they do.
+const (
+	DefaultMaxKeys = 1 << 18
+	MaxMaxKeys     = 1 << 20
+	// MaxUpdateLen bounds the encoded size of one aggregate entry update
+	// as a session sends it: frame header and length, explicit update
+	// ID, the 16-byte key, and the gpt(4) array at its largest values.
+	MaxUpdateLen = 48
+)
+
 // Table configures one output table of a Store.
 type Table struct {
 	// Name is the HAProxy stick-table name. It must differ from every
@@ -68,6 +85,10 @@ type StoreOptions struct {
 	// own wall clock, so this clock must agree with every source's within
 	// the skew bound. Tests use it to simulate skew.
 	WallClock func() time.Time
+	// MaxKeys bounds the entries all aggregate tables hold together:
+	// Set refuses a new key beyond it with ErrCapacity. Zero means
+	// DefaultMaxKeys; at most MaxMaxKeys.
+	MaxKeys int
 }
 
 // Store is the current output state that every peers session teaches to
@@ -83,16 +104,18 @@ type StoreOptions struct {
 // Retire removes a key from the store, and from then on no session sends
 // it, so HAProxy expires its copy after the aggregate table's expire,
 // while a generation change makes that copy non-authoritative at once. A
-// Store holds at most one entry per table and key, so its size, and every
-// refresh, are bounded by the keys published and not yet retired; when to
-// retire is the publisher's policy (package publish retires zero-rate
-// keys in batches, and keys it cannot evaluate at once), and the bounds are
-// phase 14's.
+// Store holds at most one entry per table and key and at most
+// StoreOptions.MaxKeys entries in all, so its size, and every teach and
+// refresh, are bounded; when to retire is the publisher's policy (package
+// publish retires zero-rate keys in batches, and keys it cannot evaluate
+// at once). Reading the changes since a sequence (Since) costs the
+// changes, not the store's size.
 type Store struct {
-	defs  []peermsg.Definition
-	kinds map[string]Kind
-	index map[string]int
-	wall  func() time.Time
+	defs    []peermsg.Definition
+	kinds   map[string]Kind
+	index   map[string]int
+	wall    func() time.Time
+	maxKeys int
 
 	// retired counts the keys Retire and RetireBatch removed.
 	retired uint64
@@ -100,13 +123,48 @@ type Store struct {
 	mu      sync.Mutex
 	seq     uint64
 	lease   Lease
+	keys    int                       // entries in all tables
 	entries []map[peermsg.Key]*stored // by table index
-	changed chan struct{}
+	peak    []int                     // by table index: see RetireBatch
+	// head and tail list every stored entry in the order of its last
+	// change (seq), oldest first, so Since costs the entries it returns,
+	// not a scan of the store.
+	head, tail *stored
+	changed    chan struct{}
 }
 
 type stored struct {
-	values Values
-	seq    uint64
+	values     Values
+	seq        uint64
+	table      int
+	key        peermsg.Key
+	prev, next *stored
+}
+
+// unlink removes e from the change list. Callers hold s.mu.
+func (s *Store) unlink(e *stored) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		s.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		s.tail = e.prev
+	}
+	e.prev, e.next = nil, nil
+}
+
+// append adds e as the most recent change. Callers hold s.mu.
+func (s *Store) append(e *stored) {
+	e.prev = s.tail
+	if s.tail != nil {
+		s.tail.next = e
+	} else {
+		s.head = e
+	}
+	s.tail = e
 }
 
 // NewStore returns an empty store for tables, which must have distinct,
@@ -122,6 +180,12 @@ func NewStore(tables []Table, opts StoreOptions) (*Store, error) {
 	}
 	if s.wall == nil {
 		s.wall = time.Now
+	}
+	switch s.maxKeys = opts.MaxKeys; {
+	case s.maxKeys == 0:
+		s.maxKeys = DefaultMaxKeys
+	case s.maxKeys < 0 || s.maxKeys > MaxMaxKeys:
+		return nil, fmt.Errorf("%w: key capacity %d outside 1..%d", ErrInvalid, opts.MaxKeys, MaxMaxKeys)
 	}
 	for _, t := range tables {
 		if t.Kind != KindAggregate && t.Kind != KindMetadata {
@@ -142,6 +206,7 @@ func NewStore(tables []Table, opts StoreOptions) (*Store, error) {
 		s.kinds[t.Name] = t.Kind
 		s.defs = append(s.defs, def)
 		s.entries = append(s.entries, map[peermsg.Key]*stored{})
+		s.peak = append(s.peak, 0)
 	}
 	return s, nil
 }
@@ -186,11 +251,24 @@ func (s *Store) Set(table string, key peermsg.Key, values Values) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if e := s.entries[i][key]; e != nil && e.values == values {
+	e := s.entries[i][key]
+	if e != nil && e.values == values {
 		return nil
 	}
+	if e == nil {
+		if s.keys >= s.maxKeys {
+			return fmt.Errorf("%w: table %s key %v: %d keys published", ErrCapacity, table, key, s.keys)
+		}
+		e = &stored{table: i, key: key}
+		s.entries[i][key] = e
+		s.peak[i] = max(s.peak[i], len(s.entries[i]))
+		s.keys++
+	} else {
+		s.unlink(e)
+	}
 	s.seq++
-	s.entries[i][key] = &stored{values: values, seq: s.seq}
+	e.values, e.seq = values, s.seq
+	s.append(e)
 	s.notify()
 	return nil
 }
@@ -228,10 +306,21 @@ func (s *Store) RetireBatch(keys map[string][]peermsg.Key) error {
 	for table, ks := range keys {
 		i := s.index[table]
 		for _, key := range ks {
-			if _, ok := s.entries[i][key]; ok {
+			if e := s.entries[i][key]; e != nil {
+				s.unlink(e)
 				delete(s.entries[i], key)
+				s.keys--
 				removed++
 			}
+		}
+		// Go maps keep their peak size: rebuild one that is mostly
+		// empty, so a burst of keys gives its memory back once retired.
+		if m := s.entries[i]; s.peak[i] >= 1024 && len(m) < s.peak[i]/4 {
+			s.entries[i] = make(map[peermsg.Key]*stored, len(m))
+			for k, e := range m {
+				s.entries[i][k] = e
+			}
+			s.peak[i] = len(m)
 		}
 	}
 	if removed == 0 {
@@ -356,29 +445,45 @@ func (s *Store) Changed() <-chan struct{} {
 // Since returns every entry that changed after sequence seq, ordered by
 // table (in Tables order) and then by change sequence, and the sequence
 // the result is current to. Since(0) is a full copy. Passing the returned
-// sequence to the next call yields exactly the later changes.
+// sequence to the next call yields exactly the later changes. It costs
+// the entries it returns (O(r log r)), however large the store.
 func (s *Store) Since(seq uint64) ([]Entry, uint64) {
 	type change struct {
 		Entry
 		table int
 	}
 	s.mu.Lock()
-	var changes []change
-	for i, m := range s.entries {
-		for k, e := range m {
-			if e.seq > seq {
-				changes = append(changes, change{Entry{Table: s.defs[i].Name, Key: k, Values: e.values, Seq: e.seq}, i})
-			}
-		}
+	n := 0
+	first := s.tail
+	for ; first != nil && first.seq > seq; first = first.prev {
+		n++
+	}
+	changes := make([]change, 0, n)
+	e := s.head
+	if first != nil {
+		e = first.next
+	}
+	for ; e != nil; e = e.next {
+		changes = append(changes, change{Entry{Table: s.defs[e.table].Name, Key: e.key, Values: e.values, Seq: e.seq}, e.table})
 	}
 	cur := s.seq
 	s.mu.Unlock()
-	slices.SortFunc(changes, func(a, b change) int {
-		return cmp.Or(cmp.Compare(a.table, b.table), cmp.Compare(a.Seq, b.Seq))
-	})
+	// The list is in sequence order already; a stable sort by table
+	// keeps it within each table.
+	slices.SortStableFunc(changes, func(a, b change) int { return cmp.Compare(a.table, b.table) })
 	out := make([]Entry, len(changes))
 	for i, c := range changes {
 		out[i] = c.Entry
 	}
 	return out, cur
 }
+
+// Len returns the number of entries the aggregate tables hold.
+func (s *Store) Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.keys
+}
+
+// MaxKeys returns the key capacity (StoreOptions.MaxKeys).
+func (s *Store) MaxKeys() int { return s.maxKeys }
