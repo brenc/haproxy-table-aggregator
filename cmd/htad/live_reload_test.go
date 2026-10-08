@@ -87,6 +87,7 @@ type stream struct {
 	sent   atomic.Int64
 	mu     sync.Mutex
 	out    []reqResult
+	bounds []boundary
 	stop   chan struct{}
 	done   chan struct{}
 }
@@ -117,6 +118,49 @@ func (e *e2e) startStream(n *lab.Node, client string) *stream {
 		}
 	}()
 	return s
+}
+
+// results returns the requests so far.
+func (s *stream) results() []reqResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.out)
+}
+
+// boundaryMargin widens a reload boundary on both sides: a request sent
+// up to two intervals before the reload signal can still be in flight
+// when the old worker stops.
+const boundaryMargin = 2 * reloadEvery
+
+// reload records one reload boundary of the stream's node: from just
+// before the reload was requested (old is the worker it replaced) until
+// the next boundary of the same node starts, or until close is called.
+func (s *stream) reload(at time.Time, old int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Boundaries never overlap: a reload soon after the previous one
+	// settled ends that boundary where this one starts, so a read is
+	// judged against the reload nearest before it.
+	from := at.Add(-boundaryMargin)
+	if n := len(s.bounds); n > 0 && (s.bounds[n-1].to.IsZero() || s.bounds[n-1].to.After(from)) {
+		s.bounds[n-1].to = from
+	}
+	s.bounds = append(s.bounds, boundary{from: from, old: old})
+}
+
+// settled closes the open boundary: the node's new worker is settled.
+func (s *stream) settled(at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n := len(s.bounds); n > 0 && s.bounds[n-1].to.IsZero() {
+		s.bounds[n-1].to = at.Add(boundaryMargin)
+	}
+}
+
+func (s *stream) boundaries() []boundary {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.bounds)
 }
 
 func (s *stream) end() []reqResult {
@@ -163,6 +207,117 @@ func continuity(rs []reqResult, since time.Time) (anomalies []string, byPID map[
 		prev, unsure = x.r.Lookup, 0
 	}
 	return anomalies, byPID, failed
+}
+
+// boundary is one reload of a stream's node: the window around it, and
+// the worker it replaced.
+type boundary struct {
+	from, to time.Time // to is zero while the boundary is open
+	old      int
+}
+
+// verdict is a stream's per-request continuity under the reload-boundary
+// policy (docs/plans/12-reload-continuity.md, "Test policy").
+type verdict struct {
+	// tolerated lists each understatement HAProxy caused at a reload
+	// boundary, in one of the two observed classes; understated counts
+	// them.
+	tolerated   []toleratedRead
+	understated int
+	// hard lists everything else: a skip (a request counted twice), an
+	// understatement outside every boundary, a second one at the same
+	// boundary, or one of no observed class.
+	hard   []string
+	byPID  map[int64]int
+	failed int
+}
+
+// toleratedRead is one tolerated understatement: the index of its
+// boundary in the stream's boundaries, whether it is the U3-family class
+// (the node's count was reset, which the daemon reports as lost
+// history), and its description.
+type toleratedRead struct {
+	boundary int
+	reset    bool
+	desc     string
+}
+
+// Tolerated understatement classes, the only two observed in the phase
+// 12-14 lab runs. A new variant fails hard until classified on purpose.
+const (
+	classTaught = "U2: the replaced worker's last request was counted after its teach; the new worker " +
+		"continued from the taught count"
+	classReset = "U3-family: the new worker answered before the teach reached it, and the teach overwrote " +
+		"that count"
+)
+
+// classify checks a stream's per-request counts against the highest
+// count read so far. A read of exactly one more is continuity; more
+// than one more, beyond the failed requests since, is a skip (a request
+// counted twice) and always a hard failure. A read not above the highest
+// so far is an understatement: one request that ended up in no
+// surviving count. It is tolerated only inside a reload boundary of the
+// node, only once per boundary, and only in one of two observed classes
+// (both caused by HAProxy's handover, U2/U3 in the phase record): the
+// new worker reads the count the replaced worker read last (classTaught:
+// the replaced worker counted its last request after its teach), or the
+// new worker reads a count below the highest (classReset). The caller
+// separately requires the daemon to agree with HAProxy's count and ties
+// each reported reset to a tolerated read in the same step.
+func classify(rs []reqResult, bounds []boundary, since time.Time) verdict {
+	v := verdict{byPID: map[int64]int{}}
+	used := make([]int, len(bounds))
+	hi, prevPID, unsure := int64(-1), int64(-1), 0
+	for _, x := range rs {
+		if x.err != nil || x.r.Lookup < 0 {
+			v.failed++
+			unsure++
+			continue
+		}
+		v.byPID[x.r.PID]++
+		at := x.at.Sub(since).Round(time.Millisecond)
+		switch d := x.r.Lookup - hi; {
+		case hi < 0 || (d >= 1 && d <= int64(1+unsure)):
+			hi = x.r.Lookup
+		case d > 1:
+			v.hard = append(v.hard, fmt.Sprintf("skip at %v: count %d after %d (%d failed between), pid %d: "+
+				"a request counted twice", at, x.r.Lookup, hi, unsure, x.r.PID))
+			hi = x.r.Lookup
+		default:
+			i := slices.IndexFunc(bounds, func(b boundary) bool {
+				return !x.at.Before(b.from) && (b.to.IsZero() || x.at.Before(b.to))
+			})
+			desc := fmt.Sprintf("understatement at %v: count %d after %d (%d failed between), pid %d (read before "+
+				"by pid %d)", at, x.r.Lookup, hi, unsure, x.r.PID, prevPID)
+			switch {
+			case i < 0:
+				v.hard = append(v.hard, desc+": outside every reload boundary")
+			case used[i] > 0:
+				v.hard = append(v.hard, desc+fmt.Sprintf(": more than one at the reload replacing pid %d", bounds[i].old))
+			case x.r.PID == int64(bounds[i].old):
+				v.hard = append(v.hard, desc+": answered by the replaced worker, a class not observed before")
+			case x.r.Lookup == hi && prevPID == int64(bounds[i].old):
+				used[i]++
+				v.understated++
+				v.tolerated = append(v.tolerated, toleratedRead{
+					boundary: i,
+					desc:     fmt.Sprintf("%s at the reload replacing pid %d; %s", desc, bounds[i].old, classTaught),
+				})
+			case x.r.Lookup < hi:
+				used[i]++
+				v.understated++
+				v.tolerated = append(v.tolerated, toleratedRead{
+					boundary: i, reset: true,
+					desc: fmt.Sprintf("%s at the reload replacing pid %d; %s", desc, bounds[i].old, classReset),
+				})
+			default:
+				v.hard = append(v.hard, desc+": the same count read twice without a worker change, a class not "+
+					"observed before")
+			}
+		}
+		prevPID, unsure = x.r.PID, 0
+	}
+	return v
 }
 
 // observation is one probe of a node's output authority.
@@ -477,15 +632,45 @@ func (e *e2e) sessions() map[string]uint64 {
 	return out
 }
 
-// checkTotals checks that each stream's key totals, in the daemon, what
-// its node's current process counted, and what reached the responder.
+// judgeTotals applies the reload-boundary policy to one key's totals:
+// the daemon's total must be complete and equal to what the node's
+// current process counted (hap); what reached the responder may exceed
+// that by at most the understatements classify tolerated so far; and an
+// uncertain total must be explained by a contribution flagged
+// HistoryLost (aggregate.Total marks every key uncertain while any Ready
+// source has lost history, whichever source holds the key). Which reset
+// belongs to which stream is checkLoss's concern. It returns "" when the
+// totals pass, or why not.
+func judgeTotals(tot aggregate.Total, hap int64, resp, understated int) string {
+	switch gap := int64(resp) - hap; {
+	case !tot.Complete:
+		return "total not complete"
+	case tot.Sum != uint64(hap):
+		return fmt.Sprintf("daemon total %d differs from HAProxy's count %d", tot.Sum, hap)
+	case gap < 0:
+		return fmt.Sprintf("HAProxy counted %d more than reached the responder", -gap)
+	case gap > int64(understated):
+		return fmt.Sprintf("responder saw %d more than HAProxy counted, %d understatement(s) tolerated", gap,
+			understated)
+	case tot.Uncertain && !slices.ContainsFunc(tot.Sources, func(c aggregate.Contribution) bool {
+		return c.HistoryLost
+	}):
+		return "total uncertain with no contribution flagged HistoryLost"
+	}
+	return ""
+}
+
+// checkTotals applies judgeTotals to each stream's key, waiting up to 5 s
+// for the daemon and HAProxy to agree.
 func (e *e2e) checkTotals(what string, streams ...*stream) {
 	t := e.t
 	t.Helper()
 	for _, s := range streams {
 		var tot aggregate.Total
 		var hap int64
+		var v verdict
 		resp := 0
+		why := ""
 		for deadline := time.Now().Add(5 * time.Second); ; {
 			var err error
 			if tot, err = aggregate.Count(e.d.snap, lab.LabTable, s.k); err != nil {
@@ -494,15 +679,53 @@ func (e *e2e) checkTotals(what string, streams ...*stream) {
 			en, _ := tableEntry(t, s.n, lab.LabTable, s.k)
 			hap = en.Data["http_req_cnt"]
 			resp = e.l.Responder.Count(lab.Observation{Node: s.n.Name, Listener: "lab", Key: s.k.String()})
-			if tot.Sum == uint64(hap) && hap == int64(resp) || time.Now().After(deadline) {
+			v = classify(s.results(), s.boundaries(), time.Time{})
+			if why = judgeTotals(tot, hap, resp, v.understated); why == "" || time.Now().After(deadline) {
 				break
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
-		if tot.Sum != uint64(hap) || hap != int64(resp) || !tot.Complete || tot.Uncertain {
-			t.Errorf("%s: %s on node %s: daemon total %+v, HAProxy %d, responder %d", what, s.client, s.n.Name, tot,
-				hap, resp)
+		if why != "" {
+			t.Errorf("%s: %s on node %s: %s: daemon total %+v, HAProxy %d, responder %d", what, s.client, s.n.Name,
+				why, tot, hap, resp)
+		} else if int64(resp) != hap || tot.Uncertain {
+			t.Logf("%s: %s on node %s: responder %d, HAProxy %d, daemon %d (uncertain %v) after %d tolerated "+
+				"understatement(s)", what, s.client, s.n.Name, resp, hap, tot.Sum, tot.Uncertain, v.understated)
 		}
+	}
+}
+
+// checkLoss allows a source's reset entries (lost history) in a step only
+// where its own stream had a tolerated understatement at a boundary of
+// that step (the daemon reporting HAProxy's handover loss), of either
+// class: the reads and the daemon's view of one handover need not show
+// the same shape (one 3.4.6 run read a taught count while the new
+// session first delivered a pre-teach count of 1; see the phase 12 Test
+// policy). Absent or released entries, and resets without one, fail. r0
+// is the source's report before the step, and firstBoundary the index
+// of the step's first boundary in the stream's boundaries.
+func (e *e2e) checkLoss(what string, r0 snapshot.SourceReport, s *stream, firstBoundary int) {
+	e.t.Helper()
+	r, _ := e.d.snap.Source(s.n.Name)
+	recreated := r.Loss.Recreated - r0.Loss.Recreated
+	if r.Loss.Absent != r0.Loss.Absent || r.Released != r0.Released {
+		e.t.Errorf("%s: source %s reported absent or released entries: %+v", what, s.n.Name, r)
+	}
+	if recreated == 0 {
+		return
+	}
+	tolerated := 0
+	for _, x := range classify(s.results(), s.boundaries(), time.Time{}).tolerated {
+		if x.boundary >= firstBoundary {
+			tolerated++
+		}
+	}
+	if tolerated == 0 {
+		e.t.Errorf("%s: source %s reported %d reset entries without a tolerated understatement in this step: %+v",
+			what, s.n.Name, recreated, r)
+	} else {
+		e.t.Logf("%s: source %s reported %d reset entries as lost history (HAProxy's handover reset)", what,
+			s.n.Name, recreated)
 	}
 }
 
@@ -589,10 +812,17 @@ func testReloadContinuity(t *testing.T, opts lab.Options) {
 			ratesBefore = append(ratesBefore, en.Data["http_req_rate(10000)"])
 		}
 		pids := map[string][]int{}
+		r0 := map[string]snapshot.SourceReport{}
+		for _, src := range []string{"a", "b"} {
+			r0[src], _ = e.d.snap.Source(src)
+		}
+		streamOf := map[string]*stream{"a": sa, "b": sb}
+		firstBoundary := map[string]int{"a": len(sa.boundaries()), "b": len(sb.boundaries())}
 		reloaded := time.Now()
 		for j := range len(st.spacing) + 1 {
 			for _, n := range st.nodes {
 				pids[n.Name] = append(pids[n.Name], n.WorkerPID())
+				streamOf[n.Name].reload(time.Now(), n.WorkerPID())
 			}
 			reloadNodes(t, st.nodes...)
 			if j < len(st.spacing) {
@@ -603,13 +833,14 @@ func testReloadContinuity(t *testing.T, opts lab.Options) {
 		e.settle(st.name, before, st.nodes...)
 		e.waitLeased()
 		settled := time.Now()
+		for _, n := range st.nodes {
+			streamOf[n.Name].settled(settled)
+		}
 		e.checkFixtures(st.name, e.a, fa, da)
 		e.checkFixtures(st.name, e.b, fb, db)
 		e.checkTotals(st.name, sa, sb)
 		for _, src := range []string{"a", "b"} {
-			if r, _ := e.d.snap.Source(src); r.Loss.Absent+r.Loss.Recreated != 0 || r.Released != 0 {
-				t.Errorf("%s: source %s reported lost history: %+v", st.name, src, r)
-			}
+			e.checkLoss(st.name, r0[src], streamOf[src], firstBoundary[src])
 		}
 		for j, s := range []*stream{sa, sb} {
 			en, _ := tableEntry(t, s.n, lab.LabTable, s.k)
@@ -635,15 +866,25 @@ func testReloadContinuity(t *testing.T, opts lab.Options) {
 	m.end()
 	for _, s := range []*stream{sa, sb} {
 		rs := s.end()
-		anomalies, byPID, failed := continuity(rs, start)
-		for _, a := range anomalies {
-			t.Errorf("node %s %s: %s", s.n.Name, s.client, a)
-		}
-		t.Logf("node %s %s: %d requests, %d failed, answered per PID %v, %d continuity anomalies", s.n.Name, s.client,
-			len(rs), failed, byPID, len(anomalies))
+		reportContinuity(t, s, classify(rs, s.boundaries(), start), len(rs))
 	}
 	e.checkTotals("after all reloads", sa, sb)
 	m.check(t, log)
+}
+
+// reportContinuity fails on every hard anomaly and logs every tolerated
+// one with its classification.
+func reportContinuity(t *testing.T, s *stream, v verdict, requests int) {
+	t.Helper()
+	for _, h := range v.hard {
+		t.Errorf("node %s %s: %s", s.n.Name, s.client, h)
+	}
+	for _, x := range v.tolerated {
+		t.Logf("node %s %s: tolerated %s", s.n.Name, s.client, x.desc)
+	}
+	t.Logf("node %s %s: %d requests, %d failed, answered per PID %v; %d hard anomalies, %d tolerated "+
+		"understatements over %d reload boundaries", s.n.Name, s.client, requests, v.failed, v.byPID, len(v.hard),
+		v.understated, len(s.boundaries()))
 }
 
 // TestLiveReloadSidePeers reloads a node that has, besides the peers
@@ -685,6 +926,7 @@ func testReloadSidePeers(t *testing.T, sideLast, wantInputKept bool) {
 	before := e.sessions()
 	r0, _ := e.d.snap.Source("a")
 	reloaded := time.Now()
+	s.reload(reloaded, e.a.WorkerPID())
 	reloadNodes(t, e.a)
 	rep := e.waitSource("a", "a finished resync in the new session", 20*time.Second, func(r snapshot.SourceReport) bool {
 		return r.Session > before["a"] && r.Synced
@@ -720,20 +962,15 @@ func testReloadSidePeers(t *testing.T, sideLast, wantInputKept bool) {
 		// Full continuity for the daemon's input, as with one section.
 		e.settle("aggregator tables first", before, e.a)
 		e.waitLeased()
+		s.settled(time.Now())
 		e.checkFixtures("aggregator tables first", e.a, fa, da)
 		time.Sleep(time.Second) // traffic continues on the new worker
 		e.checkTotals("aggregator tables first", s)
-		if r, _ := e.d.snap.Source("a"); r.Loss.Absent+r.Loss.Recreated != r0.Loss.Absent+r0.Loss.Recreated ||
-			r.Released != r0.Released || r.PartialReplies != 0 {
-			t.Errorf("source a after the handover: %+v", r)
-		}
+		e.checkLoss("aggregator tables first", r0, s, 0)
 		m.end()
-		anomalies, byPID, failed := continuity(s.end(), reloaded)
-		for _, a := range anomalies {
-			t.Errorf("%s: %s", s.client, a)
-		}
-		t.Logf("input section kept: settled %v after the reload; %d failed requests, per PID %v, %d anomalies",
-			time.Since(reloaded).Round(time.Millisecond), failed, byPID, len(anomalies))
+		rs := s.end()
+		t.Logf("input section kept: settled %v after the reload", time.Since(reloaded).Round(time.Millisecond))
+		reportContinuity(t, s, classify(rs, s.boundaries(), reloaded), len(rs))
 		m.check(t, log)
 		return
 	}

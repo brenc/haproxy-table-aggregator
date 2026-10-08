@@ -267,6 +267,101 @@ decision. Local reproduction does not authorize publishing an upstream report.
   - No daemon behavior changed: every failure mode above is already
     detected and kept safe by the phase 06/11 rules. No source epoch, no
     patch.
+  - Reload-boundary anomaly policy (orchestrator decisions, 2026-10-08;
+    see "Test policy" below): the reload tests tolerate, and log with
+    their class, only the two understatement classes observed at reload
+    boundaries, both caused by HAProxy's handover. Each is tolerated only
+    when the daemon shows no double count and its total equals HAProxy's
+    own count, and at most once per reload boundary per node. Everything
+    else, including any new variant, is a hard failure.
+- Test policy (reload-boundary anomalies, 2026-10-08):
+  - Motivation: under full-suite load (phases 13 and 14 running CPU-heavy
+    packages in parallel), `TestLiveReloadContinuity` failed three times
+    on 3.4.6 and `TestLiveReloadSidePeers` "aggregator tables first"
+    once on 3.2.25. Each failure was one per-request count anomaly at a
+    reload boundary, and per-PID maps place them in two classes:
+    - Taught count (three runs): the replaced worker's last read, then
+      the new worker's first read of the same count. Observed as "32
+      after 32" (pid 855865, then 855867; `artifacts/p13/lab-b1.log`),
+      "41 after 41" (1011984, then 1012022;
+      `artifacts/p14/lab-test-14-r1.log`), and "9 after 9" (1072567,
+      then 1072578; 3.2.25 part of `artifacts/lab-test-14-b1.log`). The
+      replaced worker counted its last request after its teach, and the
+      new worker continued from the taught count (U2).
+    - Reset (one run): "1 after 34", then 35. The new worker answered
+      before the teach reached it, the teach overwrote that count, and
+      the daemon reported the reset as lost history (U3 family;
+      `artifacts/p14/lab-test-14-r2.log`).
+      In every case the daemon monitor had 0 violations and the daemon's
+      total equalled HAProxy's own `http_req_cnt`. Two independent
+      reviewers traced the anomalies to HAProxy's handover.
+  - Implementation: `classify`, `judgeTotals`, `checkTotals` and
+    `checkLoss` in `cmd/htad/live_reload_test.go`, with unit tests
+    `TestClassifyReloadAnomalies` and `TestJudgeReloadTotals` in
+    `cmd/htad/reload_policy_test.go`. Each per-request count is compared
+    with the highest read so far. A reload boundary runs from 250 ms
+    before a node's reload is requested until 250 ms after it settled.
+    Boundaries never overlap: a node's next reload ends the previous
+    boundary where its own begins, so a read is judged against the
+    latest reload before it.
+  - Tolerated, logged with the class, at most one per boundary per node:
+    - Taught count: the new worker reads the highest count, right after
+      a read by the worker the reload replaced.
+    - Reset: the new worker reads a count below the highest.
+  - Totals, required alongside any tolerated read:
+    - The daemon's total is complete and equals the count of the node's
+      current process.
+    - The responder exceeds that count by at most the number of
+      understatements tolerated so far. The gap is permanent, so the
+      bound is cumulative and exact.
+    - An uncertain total is accepted only when a contribution is flagged
+      `HistoryLost`. `aggregate.Total` marks every key uncertain while
+      any Ready source has lost history, whichever source holds the key;
+      `TestJudgeReloadTotals` covers the r2 pattern.
+    - Within each step, a source's reset entries must coincide with a
+      tolerated understatement, of either class, on its own stream at a
+      boundary of that step, of either class: the per-request reads and
+      the daemon's view of a handover need not show the same shape. Seen
+      once on 3.4.6 (`artifacts/lab-test-12b-b1-fail.log`). The reads
+      showed the taught-count shape ("33 after 33", pid 1116149, then
+      1116152). The daemon's contribution for the key logged one decrease
+      across sessions 6 to 7, `LastDecrease` from 33 to 1: the new
+      worker's session first delivered a count of 1, a pre-teach count as
+      in the reset mechanism. The daemon reported one reset entry and
+      kept the roster local for the loss window (about 20 s). How the two
+      interleaved is not established.
+  - Hard failures:
+    - any monitor violation (two contributions of a source, or a total
+      above the requests sent);
+    - any skip: a count more than one above the highest, beyond the
+      failed requests in between (a request counted twice);
+    - an understatement outside every reload boundary, or a second one
+      within one boundary;
+    - an understatement of any other shape. Two such shapes were never
+      observed: the same count read twice without a worker change, and
+      a read answered by the replaced worker. These fail until they are
+      classified on purpose;
+    - a daemon total that differs from HAProxy's count;
+    - an uncertain total with no `HistoryLost` contribution;
+    - reported absent or released entries, or resets with no tolerated
+      reset in the same step.
+  - Scope: `TestLiveReloadContinuity`, `TestLiveReloadSharedClock`, and
+    the "aggregator tables first" subtest of `TestLiveReloadSidePeers`.
+    The old-worker, slow-handover, side-table-first, and outage tests
+    keep their own assertions. This changes neither the U1 picture nor
+    item 2.
+  - Runs after review batch 1 of this follow-up (ledger
+    `artifacts/orch/12b/ledger.md`): the first full lab-test
+    (`artifacts/lab-test-12b-b1-fail.log`) failed on 3.4.6 on that run.
+    The reload began 0.4 s after the previous one settled, so the read
+    fell into two overlapping boundaries and was judged against the
+    earlier one. The reset it caused was also tied to the reset class
+    only. Both are fixed as described above. Final tree:
+    `artifacts/check-12b-b2.log`,
+    `artifacts/p12b/b2-isolated-<version>-<n>.log`,
+    `artifacts/lab-test-12b-b2.log`. Earlier runs, with four classes
+    tolerated, are `artifacts/p12b/isolated-*` and
+    `artifacts/lab-test-12b.log`; all passed with 0 tolerated reads.
 - Handoff (owner decision required, per "Stop and handoff"):
   - U1 blocks the continuity gate for HAProxy configurations with more
     than one peers section, which the README's "other replicated state"
