@@ -48,6 +48,11 @@ var (
 	ErrIO = errors.New("peersession: connection I/O failed")
 )
 
+// ErrBacklog is the ErrLimit a session ends with when more than
+// HardBacklog bytes of output wait for a source that is not reading: a
+// slow destination. It wraps ErrLimit, so errors.Is matches both.
+var ErrBacklog = fmt.Errorf("%w: output backlog", ErrLimit)
+
 // HandshakeError describes a failed hello exchange. It wraps ErrHandshake.
 type HandshakeError struct {
 	// Code is the status code this side sent (as acceptor) or received

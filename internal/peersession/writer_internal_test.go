@@ -92,6 +92,55 @@ func TestLiveMarkerAccounting(t *testing.T) {
 	}
 }
 
+// TestLeaseUntilWritten checks that Stats.LeaseUntil reports a marker's
+// deadline only once the marker is entirely written, that a marker
+// queued behind an unwritten one replaces it, and that a written
+// revocation clears it.
+func TestLeaseUntilWritten(t *testing.T) {
+	c := &Conn{wq: &sendQueue{}}
+	until := func() time.Time { return c.Stats().LeaseUntil }
+	queue := func(n int64) {
+		c.wq.mu.Lock()
+		c.wq.total += n
+		c.wq.mu.Unlock()
+	}
+	t1 := time.Unix(1000, 0)
+	queue(100)
+	c.noteMarker(t1)
+	if !until().IsZero() {
+		t.Fatal("a queued marker counts before it is written")
+	}
+	c.noteWritten(c.wq, 99)
+	if !until().IsZero() {
+		t.Fatal("a partly written marker counts")
+	}
+	c.noteWritten(c.wq, 1)
+	if !until().Equal(t1) {
+		t.Fatalf("written marker: %v", until())
+	}
+	// A backlog: two markers queued, neither written.
+	t2, t3 := t1.Add(time.Second), t1.Add(2*time.Second)
+	queue(100)
+	c.noteMarker(t2)
+	queue(100)
+	c.noteMarker(t3)
+	c.noteWritten(c.wq, 150)
+	if !until().Equal(t1) {
+		t.Fatalf("the replaced marker counted under a backlog: %v", until())
+	}
+	c.noteWritten(c.wq, 50)
+	if !until().Equal(t3) {
+		t.Fatalf("drained: %v", until())
+	}
+	// A marker written before it was noted counts at once.
+	queue(10)
+	c.noteWritten(c.wq, 10)
+	c.noteMarker(time.Time{}) // a revocation
+	if !until().IsZero() {
+		t.Fatalf("written revocation: %v", until())
+	}
+}
+
 // TestRevocationWrittenFirst checks the order in which the writer can
 // finish a revocation before its boundary is recorded: the live marker
 // must still be withdrawn, not left outstanding.

@@ -247,7 +247,7 @@ func (s *Store) Set(table string, key peermsg.Key, values Values) error {
 		return fmt.Errorf("%w: %v table %s is written from the lease, not set", ErrInvalid, s.kinds[table], table)
 	}
 	if err := checkAggregate(values); err != nil {
-		return fmt.Errorf("%w: table %s key %v: %w", ErrInvalid, table, key, err)
+		return fmt.Errorf("%w: table %s: %w", ErrInvalid, table, err)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -257,7 +257,7 @@ func (s *Store) Set(table string, key peermsg.Key, values Values) error {
 	}
 	if e == nil {
 		if s.keys >= s.maxKeys {
-			return fmt.Errorf("%w: table %s key %v: %d keys published", ErrCapacity, table, key, s.keys)
+			return fmt.Errorf("%w: table %s: %d keys published", ErrCapacity, table, s.keys)
 		}
 		e = &stored{table: i, key: key}
 		s.entries[i][key] = e

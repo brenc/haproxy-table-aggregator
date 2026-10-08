@@ -32,7 +32,7 @@ func inboundManager(t *testing.T, names ...string) (*sources.Manager, *recorder,
 }
 
 func TestHandshakeRejections(t *testing.T) {
-	_, r, addr := inboundManager(t, "a")
+	m, r, addr := inboundManager(t, "a")
 	cases := []struct {
 		name  string
 		lines string
@@ -71,13 +71,24 @@ func TestHandshakeRejections(t *testing.T) {
 	if evs := r.snapshot(); len(evs) != 0 {
 		t.Fatalf("refused hellos produced events:\n%s", describe(evs))
 	}
+	// Each refusal is counted (just after its status line is sent),
+	// none against the source it named.
+	for deadline := time.Now().Add(fakeTimeout); m.Refused().Hello != uint64(len(cases)+1); {
+		if time.Now().After(deadline) {
+			t.Fatalf("refused hellos counted %+v, want %d", m.Refused(), len(cases)+1)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if st := status(t, m, "a"); st.FailedAttempts != 0 || st.Session != 0 {
+		t.Fatalf("refused hellos attributed to the source: %+v", st)
+	}
 	// A valid hello still works afterwards.
 	connectFake(t, addr, "a").established()
 	r.waitFor("session up", fakeTimeout, upCount("a", 1))
 }
 
 func TestHandshakeTimeout(t *testing.T) {
-	_, _, addr := inboundManager(t, "a")
+	m, _, addr := inboundManager(t, "a")
 	f := dialFake(t, addr)
 	f.send([]byte("HAProxyS 2.1\n"))
 	start := time.Now()
@@ -86,6 +97,13 @@ func TestHandshakeTimeout(t *testing.T) {
 	}
 	if d := time.Since(start); d > 3*time.Second {
 		t.Fatalf("incomplete hello held for %v", d)
+	}
+	deadline := time.Now().Add(fakeTimeout)
+	for m.Refused().Timeout != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out hello not counted: %+v", m.Refused())
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -110,6 +128,9 @@ func TestOutboundStatus(t *testing.T) {
 			t.Fatalf("last error %v, want received status 503", status(t, m, "a").LastErr)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if st := status(t, m, "a"); st.FailedAttempts == 0 || st.Up || st.Session != 0 {
+		t.Fatalf("status after a refused outbound hello: %+v", st)
 	}
 	// The daemon retries with backoff; the next attempt succeeds.
 	f = srv.next(t)

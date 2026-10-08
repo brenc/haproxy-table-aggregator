@@ -16,10 +16,12 @@ import (
 	"time"
 
 	"github.com/brenc/haproxy-table-aggregator/internal/aggregate"
+	"github.com/brenc/haproxy-table-aggregator/internal/diag"
 	"github.com/brenc/haproxy-table-aggregator/internal/lab"
 	"github.com/brenc/haproxy-table-aggregator/internal/output"
 	"github.com/brenc/haproxy-table-aggregator/internal/peermsg"
 	"github.com/brenc/haproxy-table-aggregator/internal/peersession"
+	"github.com/brenc/haproxy-table-aggregator/internal/publish"
 	"github.com/brenc/haproxy-table-aggregator/internal/snapshot"
 	"github.com/brenc/haproxy-table-aggregator/internal/sources"
 )
@@ -513,6 +515,10 @@ func TestLiveQuietAndPartition(t *testing.T) {
 	const client = "2001:db8:f1::1"
 	sessions := map[string]uint64{"a": status(t, e, "a").Session, "b": status(t, e, "b").Session}
 	revocations := e.d.pub.Stats().Revocations
+	accepted := map[string]uint64{}
+	for _, s := range e.d.diag.Status().Sources {
+		accepted[s.Name] = s.Counters.Accepted
+	}
 	quiet := 35 * time.Second
 	start := time.Now()
 	probes := 0
@@ -521,6 +527,18 @@ func TestLiveQuietAndPartition(t *testing.T) {
 		st := e.d.pub.Stats()
 		if !r.Ready || !st.Leased || st.Revocations != revocations {
 			t.Fatalf("quiet sources lost readiness after %v: roster %+v publisher %+v", time.Since(start), r, st)
+		}
+		// The diagnostics show the idle sources healthy, with no entry
+		// updates, and every destination ready.
+		ds := e.d.diag.Status()
+		for _, s := range ds.Sources {
+			if s.Reason != snapshot.CauseReady || !s.Healthy || s.Counters.Accepted != accepted[s.Name] ||
+				!s.Destination.Ready || s.Destination.Reason != diag.DestReady {
+				t.Fatalf("quiet source %s after %v: %+v destination %+v", s.Name, time.Since(start), s, s.Destination)
+			}
+		}
+		if !ds.Live || ds.Authority.Reason != publish.ReasonLeased {
+			t.Fatalf("quiet: live %v authority %+v", ds.Live, ds.Authority)
 		}
 		for _, n := range []*lab.Node{e.a, e.b} {
 			if pr := e.probe(n, client); !liveMarker(pr) {
@@ -557,6 +575,13 @@ func TestLiveQuietAndPartition(t *testing.T) {
 	}
 	revoked := e.d.pub.Stats()
 	rep, _ := e.d.snap.Source("a")
+	ds := e.d.diag.Status()
+	da, db := diagSource(t, ds, "a"), diagSource(t, ds, "b")
+	if (da.Reason != snapshot.CauseUnhealthy && da.Reason != snapshot.CauseNoSession) || da.Destination.Ready ||
+		db.Destination.Reason != diag.DestRevoked || ds.Authority.Reason != publish.ReasonSourcesNotReady {
+		t.Errorf("partition diagnostics: a %s/%s, b destination %s, authority %s", da.Reason,
+			da.Destination.Reason, db.Destination.Reason, ds.Authority.Reason)
+	}
 	if aLocal.Sub(cut) > output.MaxLease+500*time.Millisecond {
 		t.Errorf("node a fell back %v after the partition; its marker should run out within %v", aLocal.Sub(cut),
 			output.MaxLease)
@@ -574,6 +599,13 @@ func TestLiveQuietAndPartition(t *testing.T) {
 		aLocal.Sub(cut).Round(time.Millisecond), bLocal.Sub(cut).Round(time.Millisecond), rep.State, rep.Reason,
 		revoked.Revocations-revocations, len(b), last.r.LocalRate)
 
+	// The partitioned session ends at the idle timeout, for that reason.
+	for diagSource(t, e.d.diag.Status(), "a").SessionEnds[diag.EndIdle] == 0 {
+		if time.Since(cut) > 15*time.Second {
+			t.Fatalf("partitioned session not ended idle: %+v", diagSource(t, e.d.diag.Status(), "a"))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 	healed := time.Now()
 	p.set(e.a.PeersAddr, false)
 	e.waitLeased()
@@ -628,6 +660,16 @@ func TestLiveColdRestart(t *testing.T) {
 	}
 	if _, ok := e.d.snap.Lookup("a", lab.LabTable, key(t, gone)); ok {
 		t.Fatal("lost entry still held")
+	}
+	// The diagnostics name the restart: the session closed (or reset),
+	// then lost history; the other destination lost authority with it.
+	ds := e.d.diag.Status()
+	da, db := diagSource(t, ds, "a"), diagSource(t, ds, "b")
+	ended := da.SessionEnds[diag.EndClosed] + da.SessionEnds[diag.EndIO] + da.SessionEnds[diag.EndPeerError]
+	if da.Reason != snapshot.CauseHistoryLost || ended == 0 || da.Loss == nil || da.Loss.Absent != 1 ||
+		db.Destination.Reason != diag.DestRevoked {
+		t.Errorf("cold restart diagnostics: a %s ends %v loss %+v; b destination %s", da.Reason, da.SessionEnds,
+			da.Loss, db.Destination.Reason)
 	}
 	if en, _ := e.d.snap.Lookup("a", lab.LabTable, key(t, recreated)); en.Count != 2 {
 		t.Fatalf("recreated entry %+v", en)

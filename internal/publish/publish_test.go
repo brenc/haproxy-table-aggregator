@@ -1,8 +1,12 @@
 package publish_test
 
 import (
+	"bytes"
+	"fmt"
+	"log/slog"
 	"math"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -417,6 +421,42 @@ func TestOverflowSaturated(t *testing.T) {
 	}
 	if st := h.pub.Stats(); st.Saturated != 0 || st.Overflows != 1 {
 		t.Fatalf("stats %+v", st)
+	}
+}
+
+// TestSaturationLogsBounded: many keys saturating at once log at most a
+// line, with no key, and the reason codes follow the authority decision.
+func TestSaturationLogsBounded(t *testing.T) {
+	var logs bytes.Buffer
+	h := newHarness(t, publish.Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	if r := h.pub.Stats().Reason; r != publish.ReasonStarting {
+		t.Fatalf("reason before a pass: %s", r)
+	}
+	h.sync("a")
+	h.pub.Pass()
+	if st := h.pub.Stats(); st.Reason != publish.ReasonSourcesNotReady || st.Leased {
+		t.Fatalf("one source ready: %+v", st)
+	}
+	h.sync("b")
+	for i := range 32 {
+		k := key(t, fmt.Sprintf("2001:db8:%x::", i+1))
+		h.counter("a", k, math.MaxUint32, 0)
+		h.counter("b", k, 1, 0)
+	}
+	h.pub.Pass()
+	st := h.pub.Stats()
+	if st.Saturated != 32 || st.Reason != publish.ReasonLeased || !st.Leased || st.Since.IsZero() {
+		t.Fatalf("stats %+v", st)
+	}
+	text := logs.String()
+	if n := strings.Count(text, "aggregate rate saturated"); n != 1 || strings.Contains(text, "2001:db8") {
+		t.Fatalf("%d saturation lines for 32 keys, or a key logged:\n%s", n, text)
+	}
+	done := make(chan struct{})
+	close(done)
+	h.pub.Run(done)
+	if st := h.pub.Stats(); st.Reason != publish.ReasonStopped || st.Leased {
+		t.Fatalf("after Run: %+v", st)
 	}
 }
 

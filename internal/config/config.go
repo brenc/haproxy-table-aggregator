@@ -89,6 +89,18 @@
 //     the output queue (peersession.HardBacklog); in total: 64
 //     connections in handshake, from one IP address twice the configured
 //     sources (at least 8; see package sources).
+//
+// # Diagnostics
+//
+// The optional "diagnostics" block opens an HTTP listener for liveness,
+// readiness, status, and metrics (package diag). It is off unless
+// configured, and its listen address must be a loopback IP literal with
+// a port unless "allow_non_loopback" is true, which also permits an empty
+// host (every address). It serves no table contents and no credentials,
+// but source and table names and session state are operational
+// information: expose it beyond the host only to a trusted network.
+//
+//	"diagnostics": {"listen": "127.0.0.1:9180"}
 package config
 
 import (
@@ -238,6 +250,19 @@ type Config struct {
 	// again (see package publish). Zero, in a Config built directly,
 	// means output.DefaultMaxKeys.
 	MaxPublishedKeys int
+	// Diagnostics configures the diagnostics listener, or is nil for
+	// none.
+	Diagnostics *Diagnostics
+}
+
+// Diagnostics configures the diagnostics HTTP listener.
+type Diagnostics struct {
+	// Listen is the listener's address: a loopback IP literal and port,
+	// unless AllowNonLoopback.
+	Listen string
+	// AllowNonLoopback permits any IP literal, or an empty host, in
+	// Listen.
+	AllowNonLoopback bool
 }
 
 // Source is one configured source peer. Its Name is both its logical
@@ -352,6 +377,13 @@ type File struct {
 	HealthTimeout                *Duration    `json:"health_timeout"`
 	MaxSourceEntries             *int         `json:"max_source_entries"`
 	MaxPublishedKeys             *int         `json:"max_published_keys"`
+	Diagnostics                  *FileDiag    `json:"diagnostics"`
+}
+
+// FileDiag is File.Diagnostics.
+type FileDiag struct {
+	Listen           string `json:"listen"`
+	AllowNonLoopback bool   `json:"allow_non_loopback"`
 }
 
 // FileSource is one entry of File.Sources.
@@ -540,7 +572,48 @@ func (f File) Validate() (Config, error) {
 	if err := c.setTiming(f); err != nil {
 		return Config{}, err
 	}
+	if f.Diagnostics != nil {
+		d := Diagnostics(*f.Diagnostics)
+		if err := CheckDiagnosticsAddr(d.Listen, d.AllowNonLoopback); err != nil {
+			return Config{}, invalid("diagnostics.listen: %v", err)
+		}
+		if d.Listen == c.Listen && !strings.HasSuffix(d.Listen, ":0") {
+			return Config{}, invalid("diagnostics.listen: %q is also the peers listen address", d.Listen)
+		}
+		c.Diagnostics = &d
+	}
 	return c, nil
+}
+
+// CheckDiagnosticsAddr requires a diagnostics listen address: "ip:port"
+// with a loopback IP literal or, with allowNonLoopback, any IP literal or
+// an empty host. A port of 0 (an ephemeral port) is allowed.
+func CheckDiagnosticsAddr(hostport string, allowNonLoopback bool) error {
+	if hostport == "" {
+		return errors.New("required")
+	}
+	host, portS, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return err
+	}
+	if _, err = strconv.ParseUint(portS, 10, 16); err != nil {
+		return fmt.Errorf("port %q: %w", portS, err)
+	}
+	const offLoopback = "set allow_non_loopback to serve diagnostics off loopback"
+	if host == "" {
+		if !allowNonLoopback {
+			return fmt.Errorf("an empty host listens on every address; %s", offLoopback)
+		}
+		return nil
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return fmt.Errorf("host %q must be an IP literal", host)
+	}
+	if !allowNonLoopback && (!ip.IsLoopback() || ip.Zone() != "") {
+		return fmt.Errorf("%s is not a loopback address; %s", ip, offLoopback)
+	}
+	return nil
 }
 
 func (c *Config) addSources(sources []FileSource) error {

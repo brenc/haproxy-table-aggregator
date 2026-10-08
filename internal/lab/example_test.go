@@ -109,6 +109,9 @@ func TestExampleConfigs(t *testing.T) {
 	if cfg.TLS == nil || cfg.InsecurePlaintextLoopbackLab {
 		t.Fatalf("htad.json is not a mutual TLS configuration: %+v", cfg)
 	}
+	if d := cfg.Diagnostics; d == nil || d.AllowNonLoopback || !strings.HasPrefix(d.Listen, "127.0.0.1:") {
+		t.Fatalf("htad.json diagnostics %+v, want a loopback listener", d)
+	}
 	entries, err := os.ReadDir(exampleDir)
 	if err != nil {
 		t.Fatal(err)

@@ -6,6 +6,7 @@
     "ca_file": "/etc/htad/tls/sources-ca.pem"
   },
   "listen": "192.0.2.10:10000",
+  "diagnostics": {"listen": "127.0.0.1:9180"},
   "sources": [
     {"name": "a", "identity": "a.peers.example", "address": "192.0.2.11:10001"},
     {"name": "b", "identity": "b.peers.example", "address": "192.0.2.12:10002"}

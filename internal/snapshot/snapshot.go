@@ -249,6 +249,63 @@ func (s State) String() string {
 	}
 }
 
+// Cause is the reason code for a source's state: one of a fixed set, so
+// that it can label metrics and drive alerts, while SourceReport.Reason
+// gives the details.
+type Cause string
+
+// Source state causes, in the order of the state precedence in the
+// package documentation. Each fault cause is Degraded until the next
+// finished resync.
+const (
+	// CauseReady: the source is Ready.
+	CauseReady Cause = "ready"
+	// CauseSchema: a table definition or update did not match the
+	// configured schema, or the session rejected an input table.
+	CauseSchema Cause = "schema"
+	// CauseCapacity: a new key found the source at max_source_entries.
+	CauseCapacity Cause = "capacity"
+	// CauseNotInput: the source sent a table that is not an input table.
+	CauseNotInput Cause = "not_input"
+	// CauseFault: any other refused event.
+	CauseFault Cause = "fault"
+	// CauseNoSession: Disconnected.
+	CauseNoSession Cause = "no_session"
+	// CauseUnhealthy: the session read nothing for the health timeout.
+	CauseUnhealthy Cause = "unhealthy"
+	// CauseResyncPartial: the source answered the resync "partial".
+	CauseResyncPartial Cause = "resync_partial"
+	// CauseResyncPending: the resync request is unanswered.
+	CauseResyncPending Cause = "resync_pending"
+	// CauseTablesMissing: synchronized without announcing every input
+	// table.
+	CauseTablesMissing Cause = "tables_missing"
+	// CauseHistoryLost: detected lost history could still change a rate.
+	CauseHistoryLost Cause = "history_lost"
+)
+
+// Causes returns every Cause, in the order above.
+func Causes() []Cause {
+	return []Cause{
+		CauseReady, CauseSchema, CauseCapacity, CauseNotInput, CauseFault, CauseNoSession, CauseUnhealthy,
+		CauseResyncPartial, CauseResyncPending, CauseTablesMissing, CauseHistoryLost,
+	}
+}
+
+// faultCause classifies a recorded fault.
+func faultCause(err error) Cause {
+	switch {
+	case errors.Is(err, ErrSchema):
+		return CauseSchema
+	case errors.Is(err, ErrCapacity):
+		return CauseCapacity
+	case errors.Is(err, ErrNotInput):
+		return CauseNotInput
+	default:
+		return CauseFault
+	}
+}
+
 // Table is one configured input table.
 type Table struct {
 	// Name is the HAProxy table name, the logical table's identity.
@@ -364,6 +421,8 @@ type SourceReport struct {
 	Name string
 	// State is the source's state at the report's time.
 	State State
+	// Cause is the state's reason code, CauseReady when Ready.
+	Cause Cause
 	// Reason explains any state but Ready.
 	Reason string
 	// Session is the current or last session number; 0 if none yet.
@@ -379,6 +438,9 @@ type SourceReport struct {
 	Healthy bool
 	// LastRx is the last message read known for the current session.
 	LastRx time.Time
+	// UpAt is when the current session came up (monotonic), zero
+	// without one.
+	UpAt time.Time
 	// Fault is the recorded fault, if any (see the package
 	// documentation).
 	Fault error

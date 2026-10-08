@@ -208,6 +208,13 @@ type Stats struct {
 	Revocations  uint64
 	LastMarker   time.Time
 	LastDeadline uint32
+	// LeaseUntil is the wall-clock deadline of the last live lease
+	// marker entirely written to the connection, zero before one and
+	// once a revocation after it is written. A marker still queued
+	// behind a backlog does not count. The source holds authority from
+	// this session at most until then; a marker that is late or lost in
+	// transit ends it sooner.
+	LeaseUntil time.Time
 	// LiveMarker reports that a live lease marker of this session may be
 	// outstanding at the source: a publish has read a live lease it may
 	// write, or one was queued and no revocation queued after it has been
@@ -305,6 +312,7 @@ type Conn struct {
 	revocations    atomic.Uint64
 	markerNano     atomic.Int64
 	markerDL       atomic.Uint32
+	leaseUntil     atomic.Int64  // UnixNano of the last live marker's WallUntil, or 0
 	liveGen        atomic.Uint64 // live markers queued (or being queued)
 	revWritten     atomic.Uint64 // liveGen covered by a fully written revocation
 	markerPending  atomic.Bool   // publish read a live lease and may write it
@@ -508,6 +516,9 @@ func (c *Conn) Stats() Stats {
 	if n := c.markerNano.Load(); n != 0 {
 		s.LastMarker = time.Unix(0, n)
 	}
+	if n := c.leaseUntil.Load(); n != 0 {
+		s.LeaseUntil = time.Unix(0, n)
+	}
 	for _, t := range c.outs {
 		s.Outputs = append(s.Outputs, OutputStats{
 			Table:     t.def.Name,
@@ -642,7 +653,7 @@ func (c *Conn) line(ctx context.Context, what string) ([]byte, error) {
 		}
 		if err := c.fill(ctx, c.deadline); err != nil {
 			if errors.Is(err, errDeadline) {
-				return nil, &HandshakeError{Reason: "timed out reading the " + what}
+				return nil, &HandshakeError{Reason: "timed out reading the " + what, Err: os.ErrDeadlineExceeded}
 			}
 			if ctx.Err() != nil {
 				return nil, err

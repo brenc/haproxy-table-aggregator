@@ -170,14 +170,55 @@ type Options struct {
 	Logger *slog.Logger
 }
 
+// Reason is the reason code for the publisher's authority decision: one
+// of a fixed set, for metric labels and alerts.
+type Reason string
+
+// Authority reasons.
+const (
+	// ReasonStarting: no pass has run yet.
+	ReasonStarting Reason = "starting"
+	// ReasonLeased: authority is granted.
+	ReasonLeased Reason = "leased"
+	// ReasonSourcesNotReady: a configured source is not Ready (package
+	// snapshot gives each one's cause).
+	ReasonSourcesNotReady Reason = "sources_not_ready"
+	// ReasonIncomplete: the roster stopped being ready during a pass.
+	ReasonIncomplete Reason = "incomplete_view"
+	// ReasonCapacity: a key that needs publishing did not fit
+	// max_published_keys.
+	ReasonCapacity Reason = "capacity"
+	// ReasonLeaseError: the lease ran out without renewal: the output
+	// store refused the renewal because the pass outlasted the lease
+	// (authority is then revoked), or, as package diag reports it,
+	// passes stopped while the lease was held.
+	ReasonLeaseError Reason = "lease_error"
+	// ReasonStopped: Run returned (shutdown) and revoked the lease.
+	ReasonStopped Reason = "stopped"
+)
+
+// Reasons returns every Reason.
+func Reasons() []Reason {
+	return []Reason{
+		ReasonStarting, ReasonLeased, ReasonSourcesNotReady, ReasonIncomplete, ReasonCapacity, ReasonLeaseError,
+		ReasonStopped,
+	}
+}
+
 // Stats is a snapshot of a Publisher's diagnostics.
 type Stats struct {
 	// Ready reports roster readiness at the last pass, and NotReady the
 	// sources that were not Ready then, with their reasons.
 	Ready    bool
 	NotReady []string
-	// Leased reports that the last lease decision granted authority.
+	// Leased reports that the last lease decision granted authority, and
+	// Reason why it did or did not; Since is when Leased last changed
+	// (zero if never).
 	Leased bool
+	Reason Reason
+	Since  time.Time
+	// Lease is the configured lease length.
+	Lease time.Duration
 	// Leases counts SetLease calls, Revocations Revoke calls, and
 	// LeaseErrors leases SetLease refused (a pass that outlasted its
 	// lease).
@@ -287,8 +328,38 @@ type Publisher struct {
 	lastLease  time.Time
 	lastRetire time.Time
 
+	// warned limits the per-key warnings to one a second each (see
+	// warnLimited); owned by the pass loop.
+	warned [numWarnings]struct {
+		at         time.Time
+		suppressed uint64
+	}
+
 	statsMu sync.Mutex
 	stats   Stats
+}
+
+// warning is a kind of per-key warning.
+type warning int
+
+const (
+	warnNotEvaluated warning = iota
+	warnSaturated
+	numWarnings
+)
+
+// warnLimited logs a per-key warning at most once a second per kind, with
+// how many were suppressed since the last one. Keys are client addresses:
+// they are never logged, and their number must not set the log volume.
+func (p *Publisher) warnLimited(kind warning, msg string, args ...any) {
+	w := &p.warned[kind]
+	now := time.Now()
+	if now.Sub(w.at) < time.Second {
+		w.suppressed++
+		return
+	}
+	p.log.Warn(msg, append(args, "suppressed", w.suppressed)...)
+	w.at, w.suppressed = now, 0
 }
 
 // New returns a Publisher for opts.
@@ -301,6 +372,7 @@ func New(opts Options) (*Publisher, error) {
 		lease: opts.Lease, renew: opts.Renew, cad: opts.Cadence, retire: opts.RetireInterval,
 		coal: opts.Coalesce, log: opts.Logger, wake: make(chan struct{}, 1),
 	}
+	p.stats.Reason = ReasonStarting
 	if p.now == nil {
 		p.now = time.Now
 	}
@@ -310,6 +382,7 @@ func New(opts Options) (*Publisher, error) {
 	if p.lease < 0 || p.lease > output.MaxLeaseLength {
 		return nil, fmt.Errorf("%w: lease %v outside (0, %v]", ErrInvalid, p.lease, output.MaxLeaseLength)
 	}
+	p.stats.Lease = p.lease
 	if p.renew == 0 {
 		p.renew = p.lease / 4
 	}
@@ -398,8 +471,9 @@ func (p *Publisher) Run(done <-chan struct{}) {
 		if p.leased {
 			p.out.Revoke()
 			p.leased = false
-			p.update(func(s *Stats) { s.Revocations++; s.Leased = false })
+			p.update(func(s *Stats) { s.Revocations++; s.Leased = false; s.Since = time.Now() })
 		}
+		p.update(func(s *Stats) { s.Reason = ReasonStopped })
 	}()
 	for {
 		start := time.Now()
@@ -456,7 +530,7 @@ func (p *Publisher) Pass() time.Time {
 	nextRenew := wall.Add(p.renew)
 	defer p.timePass(wall)
 	if !roster.Ready {
-		p.notReady(fmt.Sprint(len(roster.NotReady()), " source(s) not ready"))
+		p.notReady(ReasonSourcesNotReady, fmt.Sprint(len(roster.NotReady()), " source(s) not ready"))
 		return nextRenew
 	}
 	for i, r := range p.routes {
@@ -479,7 +553,7 @@ func (p *Publisher) Pass() time.Time {
 		case evaluated:
 		case incomplete:
 			p.requeue(dirty)
-			p.notReady("a key's view was incomplete")
+			p.notReady(ReasonIncomplete, "a key's view was incomplete")
 			p.update(func(s *Stats) { s.Incomplete++ })
 			return nextRenew
 		case overCapacity:
@@ -501,7 +575,7 @@ func (p *Publisher) Pass() time.Time {
 			p.retireIdle()
 			p.lastRetire = wall
 		}
-		p.revoke(fmt.Sprintf("published key capacity %d reached", p.out.MaxKeys()))
+		p.revoke(ReasonCapacity, fmt.Sprintf("published key capacity %d reached", p.out.MaxKeys()))
 		p.update(func(s *Stats) { s.Capacity++ })
 		return nextRenew
 	}
@@ -603,7 +677,8 @@ func (p *Publisher) decide(i int, k peermsg.Key, rt aggregate.RateTotal, err err
 		p.withdraw(r, k, st)
 		p.setDue(st, time.Time{})
 		p.update(func(s *Stats) { s.Errors++; s.LastError = err.Error() })
-		p.log.Warn("aggregate rate not evaluated; key withdrawn", "table", r.Input, "key", k, "err", err)
+		p.warnLimited(warnNotEvaluated, "aggregate rate not evaluated; key withdrawn", "table", r.Input,
+			"reason", "evaluation_error", "err", err)
 		return evaluated
 	}
 	due, _ := p.cad.Due(rt)
@@ -617,8 +692,8 @@ func (p *Publisher) decide(i int, k peermsg.Key, rt aggregate.RateTotal, err err
 		v, saturated = math.MaxUint32, true
 		if !st.saturated {
 			p.update(func(s *Stats) { s.Overflows++ })
-			p.log.Warn("aggregate rate saturated: it does not fit the output slot", "table", r.Input,
-				"key", k, "rate", rt.Sum, "published", v)
+			p.warnLimited(warnSaturated, "aggregate rate saturated: it does not fit the output slot", "table",
+				r.Input, "reason", "saturated", "published", v)
 		}
 	case err != nil:
 		p.withdraw(r, k, st)
@@ -745,33 +820,46 @@ func (p *Publisher) requeue(dirty []map[peermsg.Key]bool) {
 // setLease certifies every value written so far as current at wall.
 func (p *Publisher) setLease(wall time.Time) {
 	if err := p.out.SetLease(wall.Add(p.lease)); err != nil {
+		// The store refuses only a lease that has already ended: the
+		// pass outlasted it, so the lease held before has ended too.
+		// That is a loss of authority, revoked and reported as one.
 		p.update(func(s *Stats) { s.LeaseErrors++; s.LastError = err.Error() })
-		p.log.Warn("lease not renewed", "err", err)
+		p.log.Warn("lease not renewed", "reason", ReasonLeaseError, "err", err)
+		p.revoke(ReasonLeaseError, "the pass outlasted the lease")
 		return
 	}
-	if !p.leased {
-		p.log.Info("aggregate authority granted", "lease", p.lease)
+	granted := !p.leased
+	if granted {
+		p.log.Info("aggregate authority granted", "reason", ReasonLeased, "lease", p.lease)
 	}
 	p.leased, p.lastLease = true, wall
-	p.update(func(s *Stats) { s.Leases++; s.Leased = true; s.LastLease = wall })
+	p.update(func(s *Stats) {
+		s.Leases++
+		s.Leased, s.Reason, s.LastLease = true, ReasonLeased, wall
+		if granted {
+			s.Since = wall
+		}
+	})
 }
 
 // notReady stops certifying: it revokes a held lease once and makes the
 // next ready pass reevaluate every key.
-func (p *Publisher) notReady(why string) {
+func (p *Publisher) notReady(reason Reason, detail string) {
 	p.wasReady = false
-	p.revoke(why)
+	p.revoke(reason, detail)
 }
 
-// revoke revokes a held lease once. Unlike notReady it leaves the next
-// pass incremental: every key evaluated so far holds its current value.
-func (p *Publisher) revoke(why string) {
+// revoke revokes a held lease once, recording reason. Unlike notReady it
+// leaves the next pass incremental: every key evaluated so far holds its
+// current value.
+func (p *Publisher) revoke(reason Reason, detail string) {
 	if p.leased {
 		p.out.Revoke()
 		p.leased = false
-		p.log.Info("aggregate authority revoked", "reason", why)
-		p.update(func(s *Stats) { s.Revocations++; s.Leased = false })
+		p.log.Info("aggregate authority revoked", "reason", reason, "detail", detail)
+		p.update(func(s *Stats) { s.Revocations++; s.Leased = false; s.Since = time.Now() })
 	}
+	p.update(func(s *Stats) { s.Reason = reason })
 	p.publishStats()
 }
 

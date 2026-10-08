@@ -195,7 +195,7 @@ func sum(table string, key peermsg.Key, roster snapshot.Roster, entries []snapsh
 		if c.Counted {
 			var err error
 			if t.Sum, err = add(t.Sum, uint64(c.Count)); err != nil {
-				return Total{}, fmt.Errorf("table %s key %v source %s: %w", table, key, src.Name, err)
+				return Total{}, fmt.Errorf("table %s source %s: %w", table, src.Name, err)
 			}
 			if c.Discontinuous || c.HeldOver {
 				t.Uncertain = true
@@ -225,7 +225,7 @@ func add(a, b uint64) (uint64, error) {
 // whether the total is Complete or Uncertain is the caller's decision.
 func (t Total) Uint32() (uint32, error) {
 	if t.Sum > math.MaxUint32 {
-		return 0, fmt.Errorf("%w: total %d of table %s key %v exceeds 32 bits", ErrOverflow, t.Sum, t.Table, t.Key)
+		return 0, fmt.Errorf("%w: total %d of table %s exceeds 32 bits", ErrOverflow, t.Sum, t.Table)
 	}
 	return uint32(t.Sum), nil
 }

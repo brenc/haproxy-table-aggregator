@@ -72,6 +72,8 @@ func TestUsageErrors(t *testing.T) {
 		"no config":         nil,
 		"extra argument":    {"-config", good, "x"},
 		"bad level":         {"-config", good, "-log-level", "loud"},
+		"bad log format":    {"-config", good, "-log-format", "xml"},
+		"bad events mode":   {"-config", good, "-events", "some"},
 		"missing file":      {"-config", filepath.Join(t.TempDir(), "none.json")},
 		"plaintext not set": {"-config", plain},
 	} {
@@ -119,7 +121,7 @@ func TestRunEvents(t *testing.T) {
 	addr := make(chan string, 1)
 	done := make(chan error, 1)
 	go func() {
-		done <- runWith(ctx, []string{"-config", cfg}, &out, &errOut, hooks{ready: func(d *daemon) {
+		done <- runWith(ctx, []string{"-config", cfg, "-events", "all"}, &out, &errOut, hooks{ready: func(d *daemon) {
 			addr <- d.m.Addr().String()
 		}})
 	}()
@@ -172,7 +174,7 @@ func TestRunEvents(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if !strings.Contains(errOut.String(), "source=a state=ready session=1 entries=1") {
+	if !strings.Contains(errOut.String(), "source=a state=ready reason=ready session=1 entries=1") {
 		t.Fatalf("no ready source with its entry; log:\n%s", errOut.String())
 	}
 	stopAt := time.Now()
@@ -418,7 +420,8 @@ func blockedStdout(t *testing.T, second bool) {
 	defer func() { _ = pr.Close() }()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-config", cfg)
+	// Every update is an event line, so the pipe fills.
+	cmd := exec.CommandContext(ctx, os.Args[0], "-config", cfg, "-events", "all")
 	cmd.Env = append(os.Environ(), envChild+"=1")
 	cmd.Stdout = pw
 	var errOut syncBuffer

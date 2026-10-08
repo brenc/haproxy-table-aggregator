@@ -276,6 +276,11 @@ func (c *Conn) writeLease(ctx context.Context, l output.Lease) error {
 		}
 		c.markerDL.Store(values[output.SlotDeadline])
 		c.markerNano.Store(time.Now().UnixNano())
+		if l.Valid {
+			c.noteMarker(l.WallUntil)
+		} else {
+			c.noteMarker(time.Time{})
+		}
 	}
 	return nil
 }

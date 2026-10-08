@@ -311,3 +311,20 @@ func direction(ev sources.Event) peersession.Direction {
 	up, _ := ev.Body.(peersession.SessionUp)
 	return up.Direction
 }
+
+// waitStatus waits up to fakeTimeout for the source's status to satisfy
+// ok.
+func waitStatus(t *testing.T, m *sources.Manager, source, what string, ok func(sources.SourceStatus) bool) {
+	t.Helper()
+	deadline := time.Now().Add(fakeTimeout)
+	for {
+		st := status(t, m, source)
+		if ok(st) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: status %+v", what, st)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}

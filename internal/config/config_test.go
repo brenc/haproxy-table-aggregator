@@ -161,6 +161,18 @@ func TestInvalid(t *testing.T) {
 		"too many published keys": addField(`"max_published_keys": 1048577`),
 		"more inputs than session": edit(`[{"name": "lab_in", "period": "10s"}]`,
 			`[{"name": "x", "period": "1s"}, {"name": "y", "period": "1s"}], "max_session_tables": 1`),
+		"diagnostics without listen":    addField(`"diagnostics": {}`),
+		"diagnostics off loopback":      addField(`"diagnostics": {"listen": "192.0.2.1:9180"}`),
+		"diagnostics on every address":  addField(`"diagnostics": {"listen": ":9180"}`),
+		"diagnostics wildcard":          addField(`"diagnostics": {"listen": "0.0.0.0:9180"}`),
+		"diagnostics hostname":          addField(`"diagnostics": {"listen": "localhost:9180"}`),
+		"diagnostics hostname, allowed": addField(`"diagnostics": {"listen": "localhost:9180", "allow_non_loopback": true}`),
+		"diagnostics without port":      addField(`"diagnostics": {"listen": "127.0.0.1"}`),
+		"diagnostics on the peers port": addField(`"diagnostics": {"listen": "127.0.0.1:10000"}`),
+		"diagnostics unknown field":     addField(`"diagnostics": {"listen": "127.0.0.1:9180", "path": "/x"}`),
+		"diagnostics zoned loopback":    addField(`"diagnostics": {"listen": "[::1%lo]:9180"}`),
+		"diagnostics bad port":          addField(`"diagnostics": {"listen": "127.0.0.1:70000"}`),
+		"diagnostics bad port, allowed": addField(`"diagnostics": {"listen": "192.0.2.1:x", "allow_non_loopback": true}`),
 	}
 	for name, doc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -188,6 +200,12 @@ func TestValidVariants(t *testing.T) {
 		"outbound only": strings.Replace(strings.Replace(example, `"listen": "127.0.0.1:10000",`, ``, 1),
 			`{"name": "a"}`, `{"name": "a", "address": "127.0.0.2:1"}`, 1),
 		"no outputs": strings.Split(example, ",\n  \"outputs\"")[0] + "\n}",
+		"diagnostics": strings.Replace(example, `"local_peer": "agg",`,
+			`"local_peer": "agg", "diagnostics": {"listen": "127.0.0.1:9180"},`, 1),
+		"diagnostics ipv6 ephemeral": strings.Replace(example, `"local_peer": "agg",`,
+			`"local_peer": "agg", "diagnostics": {"listen": "[::1]:0"},`, 1),
+		"diagnostics off loopback": strings.Replace(example, `"local_peer": "agg",`,
+			`"local_peer": "agg", "diagnostics": {"listen": ":9180", "allow_non_loopback": true},`, 1),
 		"timing set": strings.Replace(strings.Split(example, ",\n  \"outputs\"")[0]+"\n}", `"local_peer": "agg",`,
 			`"local_peer": "agg", "heartbeat": "1s", "idle_timeout": "4s", "event_timeout": "500ms", "request_resync": true, `+
 				`"health_timeout": "4s", "max_source_entries": 10, "max_published_keys": 7,`, 1),
@@ -204,6 +222,13 @@ func TestValidVariants(t *testing.T) {
 			}
 			if name == "no outputs" && len(c.Outputs) != 0 {
 				t.Fatalf("outputs %+v", c.Outputs)
+			}
+			if name == "diagnostics" && (c.Diagnostics == nil || c.Diagnostics.Listen != "127.0.0.1:9180" ||
+				c.Diagnostics.AllowNonLoopback) {
+				t.Fatalf("diagnostics %+v", c.Diagnostics)
+			}
+			if name == "no outputs" && c.Diagnostics != nil {
+				t.Fatalf("diagnostics on by default: %+v", c.Diagnostics)
 			}
 		})
 	}

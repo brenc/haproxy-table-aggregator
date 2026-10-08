@@ -17,7 +17,7 @@
 - [ ] [12 — Reload continuity gate](12-reload-continuity.md)
 - [x] [13 — Mutual TLS and peer authorization](13-peer-security.md)
 - [x] [14 — Resource bounds](14-resource-bounds.md)
-- [ ] [15 — Operational visibility](15-observability.md)
+- [x] [15 — Operational visibility](15-observability.md)
 - [ ] [16 — Failure qualification](16-failure-qualification.md)
 - [ ] [17 — Upstream compatibility and CI](17-compatibility-ci.md)
 - [ ] [18 — Load qualification](18-load-qualification.md)

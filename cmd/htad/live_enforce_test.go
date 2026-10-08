@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/brenc/haproxy-table-aggregator/internal/diag"
 	"github.com/brenc/haproxy-table-aggregator/internal/lab"
 	"github.com/brenc/haproxy-table-aggregator/internal/lab/labtest"
 	"github.com/brenc/haproxy-table-aggregator/internal/output"
@@ -800,6 +801,15 @@ func TestLiveSlowDestination(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	sb := status(t, e, "b").Stats
+	// The diagnostics explain b's lost authority by its own queue and
+	// lease, while a and the roster stay ready.
+	ds := e.d.diag.Status()
+	da, db := diagSource(t, ds, "a"), diagSource(t, ds, "b")
+	if db.Destination.Ready || (db.Destination.Reason != diag.DestBacklog && db.Destination.Reason != diag.DestExpired) ||
+		db.Destination.LeaseRemainingMS != 0 || !da.Destination.Ready || !ds.RosterReady || !ds.Authority.Leased {
+		t.Errorf("stall diagnostics: b %+v, a %+v, roster %v, authority %+v", db.Destination, da.Destination,
+			ds.RosterReady, ds.Authority)
+	}
 	st.end()
 	released := time.Now()
 	var bBack time.Time
@@ -840,6 +850,8 @@ func TestLiveSlowDestination(t *testing.T) {
 		"b's input read %v after; roster ready throughout %v; b's session queued %d bytes (max %d), deferred %d",
 		probes-aLocal, probes, bLocal.Sub(stalled).Round(time.Millisecond), bSeen.Sub(stalled).Round(time.Millisecond),
 		ready, sb.OutQueued, sb.MaxOutQueued, sb.OutDeferred)
+	t.Logf("diagnostics during the stall: b %s (lease left %d ms, %d bytes queued), a %s",
+		db.Destination.Reason, db.Destination.LeaseRemainingMS, db.Destination.OutputQueuedBytes, da.Destination.Reason)
 	t.Logf("node b regained authority %v after the stall ended, session %d unchanged",
 		bBack.Sub(released).Round(time.Millisecond), sessionB)
 }

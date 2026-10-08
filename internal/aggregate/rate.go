@@ -160,8 +160,8 @@ func sumRates(table string, key peermsg.Key, period peermsg.Millis, roster snaps
 		}
 		if found {
 			if e.Period != period {
-				return RateTotal{}, fmt.Errorf("table %s key %v source %s: %w: entry period %v, table period %v",
-					table, key, src.Name, rate.ErrPeriod, e.Period, period)
+				return RateTotal{}, fmt.Errorf("table %s source %s: %w: entry period %v, table period %v",
+					table, src.Name, rate.ErrPeriod, e.Period, period)
 			}
 			c.Present, c.Session, c.Deadline = true, e.Session, e.Deadline
 			c.Counter = rate.Counter{Value: e.Rate, Period: e.Period, Received: e.Received}
@@ -179,7 +179,7 @@ func sumRates(table string, key peermsg.Key, period peermsg.Millis, roster snaps
 		if c.Counted {
 			var err error
 			if r.Sum, err = add(r.Sum, c.Estimate); err != nil {
-				return RateTotal{}, fmt.Errorf("table %s key %v source %s: %w", table, key, src.Name, err)
+				return RateTotal{}, fmt.Errorf("table %s source %s: %w", table, src.Name, err)
 			}
 			r.Uncertain = r.Uncertain || c.HeldOver || c.AgeOutOfRange
 			if !c.Next.IsZero() && (r.Next.IsZero() || c.Next.Before(r.Next)) {
@@ -234,7 +234,7 @@ func (r RateTotal) DecayBound(d time.Duration) uint64 {
 // ErrOverflow if it exceeds math.MaxUint32. Nothing wraps or saturates.
 func (r RateTotal) Uint32() (uint32, error) {
 	if r.Sum > math.MaxUint32 {
-		return 0, fmt.Errorf("%w: rate %d of table %s key %v exceeds 32 bits", ErrOverflow, r.Sum, r.Table, r.Key)
+		return 0, fmt.Errorf("%w: rate %d of table %s exceeds 32 bits", ErrOverflow, r.Sum, r.Table)
 	}
 	return uint32(r.Sum), nil
 }
@@ -251,7 +251,7 @@ func (r RateTotal) Uint32() (uint32, error) {
 // outcome.
 func (r RateTotal) Authoritative() (uint32, error) {
 	if !r.Complete {
-		return 0, fmt.Errorf("%w: table %s key %v at %v", ErrIncomplete, r.Table, r.Key, r.At)
+		return 0, fmt.Errorf("%w: table %s at %v", ErrIncomplete, r.Table, r.At)
 	}
 	return r.Uint32()
 }

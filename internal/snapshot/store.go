@@ -289,7 +289,7 @@ func (s *Store) update(src *source, ev peersession.EntryUpdated) error {
 	}
 	e, err := entryFrom(u, t.def)
 	if err != nil {
-		return refuse(ErrSchema, "source %s table %s key %v: %v", src.name, ev.Table, u.Key, err)
+		return refuse(ErrSchema, "source %s table %s: %v", src.name, ev.Table, err)
 	}
 	e.Session = src.session
 	now := s.now()
@@ -734,7 +734,7 @@ func (s *Store) report(src *source, now time.Time) SourceReport {
 		Decreases: src.decreases, Released: src.released, Loss: src.loss,
 	}
 	if src.up {
-		rep.LastRx = src.lastRx
+		rep.LastRx, rep.UpAt = src.lastRx, src.upAt
 		rep.Healthy = now.Sub(src.lastRx) < s.health
 	}
 	var missing []string
@@ -750,27 +750,27 @@ func (s *Store) report(src *source, now time.Time) SourceReport {
 	}
 	switch {
 	case src.fault != nil:
-		rep.State, rep.Reason = Degraded, "fault: "+src.fault.Error()
+		rep.State, rep.Cause, rep.Reason = Degraded, faultCause(src.fault), "fault: "+src.fault.Error()
 	case !src.up:
-		rep.State, rep.Reason = Disconnected, "no session"
+		rep.State, rep.Cause, rep.Reason = Disconnected, CauseNoSession, "no session"
 	case !rep.Healthy:
-		rep.State = Degraded
+		rep.State, rep.Cause = Degraded, CauseUnhealthy
 		rep.Reason = fmt.Sprintf("unhealthy: last message read %v ago, bound %v",
 			now.Sub(src.lastRx).Round(time.Millisecond), s.health)
 	case !src.synced && src.partials > 0:
-		rep.State = Syncing
+		rep.State, rep.Cause = Syncing, CauseResyncPartial
 		rep.Reason = fmt.Sprintf("source answered %d resync request(s) partial; retrying", src.partials)
 	case !src.synced:
-		rep.State, rep.Reason = Syncing, "awaiting the resync reply"
+		rep.State, rep.Cause, rep.Reason = Syncing, CauseResyncPending, "awaiting the resync reply"
 	case len(missing) > 0:
-		rep.State, rep.Reason = Degraded, fmt.Sprintf("synchronized without announcing input tables %v", missing)
+		rep.State, rep.Cause, rep.Reason = Degraded, CauseTablesMissing, fmt.Sprintf("synchronized without announcing input tables %v", missing)
 	case now.Before(src.loss.RateUntil):
-		rep.State = Degraded
+		rep.State, rep.Cause = Degraded, CauseHistoryLost
 		rep.Reason = fmt.Sprintf("history lost: %d entries absent from a later session and %d recreated "+
 			"lower (last in session %d); rates complete again in %v", src.loss.Absent, src.loss.Recreated,
 			src.loss.Session, src.loss.RateUntil.Sub(now).Round(time.Millisecond))
 	default:
-		rep.State = Ready
+		rep.State, rep.Cause = Ready, CauseReady
 	}
 	return rep
 }

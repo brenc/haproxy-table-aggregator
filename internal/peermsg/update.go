@@ -272,7 +272,7 @@ func AppendUpdate(dst []byte, def Definition, u Update) ([]byte, error) {
 	}
 	for i, f := range def.Fields {
 		if err := checkValue(f, u.Values[i]); err != nil {
-			return dst, fmt.Errorf("table %s key %v: %w", def.Name, u.Key, err)
+			return dst, fmt.Errorf("table %s: %w", def.Name, err)
 		}
 	}
 	if u.Timed && u.Remaining > MaxRemaining {

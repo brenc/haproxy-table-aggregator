@@ -200,9 +200,19 @@ func TestStalledQueueFreesSlot(t *testing.T) {
 		t.Fatalf("daemon sent %v", got)
 	}
 	ended := time.Now()
+	// While its SessionDown waits for room, the closed session is no
+	// longer reported up.
+	waitStatus(t, m, "a", "closed session not up", func(st sources.SourceStatus) bool {
+		return !st.Up && st.Session == 1
+	})
 	// The next connection gets the slot within the lifecycle bound.
 	f2 := connectFake(t, addr, "a")
 	waited := time.Since(ended)
+	// Its SessionUp waits for room: the session is not reported, neither
+	// up nor by its number, before the application could have seen it.
+	if st := status(t, m, "a"); st.Up || st.Session != 1 {
+		t.Fatalf("status %+v while session 2's SessionUp waits, want session 1, not up", st)
+	}
 	if bound := sources.LifecycleWait(cfg) + time.Second; waited > bound {
 		t.Fatalf("next session established %v after the stalled one ended, bound %v", waited, bound)
 	}
@@ -213,8 +223,8 @@ func TestStalledQueueFreesSlot(t *testing.T) {
 		t.Fatalf("a session whose SessionUp was not queued sent %v", got)
 	}
 	st := status(t, m, "a")
-	if st.Up || st.Gaps != 2 {
-		t.Fatalf("status %+v, want not up with 2 dropped lifecycle events", st)
+	if st.Up || st.Gaps != 2 || st.Session != 1 {
+		t.Fatalf("status %+v, want session 1 not up with 2 dropped lifecycle events", st)
 	}
 	applyMu.Lock()
 	if applied["peersession.SessionUp"] != 1 || applied["peersession.SessionDown"] != 1 {
@@ -236,6 +246,9 @@ func TestStalledQueueFreesSlot(t *testing.T) {
 				t.Fatalf("session after dropped events not flagged: %+v", u[1])
 			}
 			checkLifecycle(t, got)
+			if st := status(t, m, "a"); !st.Up || st.Session != u[1].Session {
+				t.Fatalf("status %+v, want the queued session %d up", st, u[1].Session)
+			}
 			break
 		}
 		if time.Now().After(deadline) {

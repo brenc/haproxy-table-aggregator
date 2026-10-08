@@ -81,7 +81,7 @@
 // late, and a source that stops receiving markers falls back to local
 // protection when its last one runs out, while other sessions are
 // unaffected. Each write waits at most the idle timeout, and more than
-// HardBacklog bytes queued ends the session with ErrLimit.
+// HardBacklog bytes queued ends the session with ErrBacklog (an ErrLimit).
 //
 // # Failure handling
 //

@@ -5,19 +5,30 @@
 // every source, with the readiness lease that makes the output
 // authoritative while every source is ready (package publish). HAProxy
 // enforces locally from those tables; nothing calls the daemon per
-// request. It also writes each validated session and table event to
-// stdout as one JSON object per line, logs source state changes, roster
-// readiness, and authority changes, and keeps no state across restarts:
-// a restarted daemon rebuilds every source's snapshot from the full
-// resync it requests and grants no authority until every source has
-// finished one (package snapshot, Recovery).
+// request. It keeps no state across restarts: a restarted daemon
+// rebuilds every source's snapshot from the full resync it requests and
+// grants no authority until every source has finished one (package
+// snapshot, Recovery).
 //
-//	htad -config htad.json [-log-level info]
+//	htad -config htad.json [-log-level info] [-log-format text|json]
+//	     [-events lifecycle|all|none]
 //
-// Logs go to stderr. SIGINT or SIGTERM revokes the lease, waits at most
-// 500 ms for every session to write the revocation, closes every session,
-// and exits 0. The configuration format is documented in
-// internal/config.
+// Logs go to stderr as structured records (logfmt-style text or JSON):
+// session, source state, destination readiness, and authority changes,
+// each with the source, session, table, and a reason code where they
+// apply (package diag lists the codes). Nothing is logged per update or
+// per key, and no request key or credential is logged. Stdout carries a
+// JSON event line per session lifecycle and table event (-events
+// lifecycle, the default); -events all adds a line per entry update,
+// keys included, for debugging only: its volume follows the update
+// rate, and a stdout that cannot keep up slows the sessions (see
+// package sources, Event queue). With a "diagnostics" block in the
+// configuration, an HTTP listener (loopback by default) serves /livez,
+// /readyz, /status, and /metrics (package diag).
+//
+// SIGINT or SIGTERM revokes the lease, waits at most 500 ms for every
+// session to write the revocation, closes every session, and exits 0.
+// The configuration format is documented in internal/config.
 //
 // Peers sessions use mutual TLS with explicit per-source certificate
 // identities (the policy is in internal/peertls); plaintext requires the
@@ -61,7 +72,9 @@ import (
 	"time"
 
 	"github.com/brenc/haproxy-table-aggregator/internal/config"
+	"github.com/brenc/haproxy-table-aggregator/internal/diag"
 	"github.com/brenc/haproxy-table-aggregator/internal/output"
+	"github.com/brenc/haproxy-table-aggregator/internal/peersession"
 	"github.com/brenc/haproxy-table-aggregator/internal/publish"
 	"github.com/brenc/haproxy-table-aggregator/internal/snapshot"
 	"github.com/brenc/haproxy-table-aggregator/internal/sources"
@@ -100,30 +113,50 @@ const maintainInterval = 250 * time.Millisecond
 
 // maintain runs the snapshot store's housekeeping until ctx ends: it
 // records each session's last message read (heartbeats included, which
-// produce no events), removes expired entries, and logs every source
-// state change and every change of roster readiness.
-func maintain(ctx context.Context, m *sources.Manager, store *snapshot.Store, log *slog.Logger) {
+// produce no events; the collector's status read does this), removes
+// expired entries, marks the process live, and logs every change of a
+// source's state or reason, of a destination's readiness, and of roster
+// readiness. Its log volume follows those transitions, never traffic.
+func maintain(ctx context.Context, store *snapshot.Store, c *diag.Collector, log *slog.Logger) {
 	tick := time.NewTicker(maintainInterval)
 	defer tick.Stop()
-	states := map[string]snapshot.State{}
+	type seen struct {
+		cause snapshot.Cause
+		dest  diag.Reason
+	}
+	last := map[string]seen{}
 	ready := false
 	for {
-		store.ObserveStatus(m.Status())
 		store.Expire()
-		r := store.Roster()
-		for _, src := range r.Sources {
-			if states[src.Name] != src.State {
-				states[src.Name] = src.State
-				log.Info("source state", "source", src.Name, "state", src.State.String(), "session", src.Session,
-					"entries", src.Entries, "reason", src.Reason)
+		st := c.Status()
+		c.Tick()
+		for _, src := range st.Sources {
+			prev, now := last[src.Name], seen{cause: src.Reason}
+			if src.Destination != nil {
+				now.dest = src.Destination.Reason
 			}
+			if prev.cause != now.cause {
+				logSource(log, src)
+			}
+			if d := src.Destination; d != nil && prev.dest != now.dest {
+				log.Info("destination readiness", "source", src.Name, "session", src.Session, "ready", d.Ready,
+					"reason", d.Reason, "lease_remaining_ms", d.LeaseRemainingMS,
+					"output_queued_bytes", d.OutputQueuedBytes, "tables_taught", d.TablesTaught)
+			}
+			last[src.Name] = now
 		}
-		if r.Ready != ready {
-			ready = r.Ready
+		if st.RosterReady != ready {
+			ready = st.RosterReady
 			if ready {
-				log.Info("roster ready", "sources", len(r.Sources))
+				log.Info("roster ready", "sources", len(st.Sources))
 			} else {
-				log.Info("roster not ready", "not_ready", len(r.NotReady()))
+				n := 0
+				for _, src := range st.Sources {
+					if src.Reason != snapshot.CauseReady {
+						n++
+					}
+				}
+				log.Info("roster not ready", "not_ready", n)
 			}
 		}
 		select {
@@ -132,6 +165,39 @@ func maintain(ctx context.Context, m *sources.Manager, store *snapshot.Store, lo
 		case <-tick.C:
 		}
 	}
+}
+
+// logSource logs a source's state: its reason code, the detail, and, for
+// a schema fault, the input tables whose definitions were refused.
+func logSource(log *slog.Logger, src diag.SourceStatus) {
+	args := []any{
+		"source", src.Name, "state", src.State, "reason", src.Reason, "session", src.Session,
+		"entries", src.Entries,
+	}
+	var rejected []string
+	for _, t := range src.Tables {
+		if t.Rejected {
+			rejected = append(rejected, t.Name)
+		}
+	}
+	switch len(rejected) {
+	case 0:
+	case 1:
+		args = append(args, "table", rejected[0])
+	default:
+		args = append(args, "tables", rejected)
+	}
+	if src.Detail != "" {
+		args = append(args, "detail", src.Detail)
+	}
+	if e := src.LastError; e != nil {
+		args = append(args, "last_error", e.Reason)
+	}
+	level := slog.LevelInfo
+	if src.Reason != snapshot.CauseReady && src.State == snapshot.Degraded.String() {
+		level = slog.LevelWarn
+	}
+	log.Log(context.Background(), level, "source state", args...)
 }
 
 // revocationDrain bounds how long shutdown waits for every session to
@@ -178,6 +244,8 @@ func start(ctx context.Context, cfg config.Config, log *slog.Logger, h hooks) (*
 		return nil, err
 	}
 	d := &daemon{snap: snap, out: out}
+	// The manager exists before anything reads the collector.
+	status := func() []sources.SourceStatus { return d.m.Status() }
 	apply := snap.Apply
 	var routes []publish.Route
 	for _, o := range cfg.Outputs {
@@ -189,7 +257,7 @@ func start(ctx context.Context, cfg config.Config, log *slog.Logger, h hooks) (*
 		opts := publish.Options{
 			Snapshot: snap, Output: out, Routes: routes, Logger: log,
 			// The manager exists before the publisher runs.
-			Status: func() []sources.SourceStatus { return d.m.Status() },
+			Status: status,
 		}
 		if h.publish != nil {
 			h.publish(&opts)
@@ -199,6 +267,12 @@ func start(ctx context.Context, cfg config.Config, log *slog.Logger, h hooks) (*
 		}
 		apply = d.pub.Apply
 	}
+	d.diag = diag.New(diag.Options{
+		Config: cfg, Snapshot: snap, Publisher: d.pub, Sources: status,
+		Refused:    func() sources.Refused { return d.m.Refused() },
+		EventQueue: func() (int, int) { return len(d.m.Events()), cap(d.m.Events()) },
+	})
+	apply = d.diag.Apply(apply)
 	if h.applied != nil {
 		inner := apply
 		apply = func(ev sources.Event) error {
@@ -207,16 +281,35 @@ func start(ctx context.Context, cfg config.Config, log *slog.Logger, h hooks) (*
 			return applyErr
 		}
 	}
+	var lc net.ListenConfig
+	if dc := cfg.Diagnostics; dc != nil {
+		// Validated with the rest of the configuration; re-checked here
+		// for a Config built directly.
+		if cerr := config.CheckDiagnosticsAddr(dc.Listen, dc.AllowNonLoopback); cerr != nil {
+			return nil, fmt.Errorf("diagnostics: %w: %w", config.ErrInvalid, cerr)
+		}
+		if d.diagLn, err = lc.Listen(ctx, "tcp", dc.Listen); err != nil {
+			return nil, fmt.Errorf("diagnostics listen: %w", err)
+		}
+	}
+	closeDiag := func() {
+		if d.diagLn != nil {
+			_ = d.diagLn.Close()
+		}
+	}
 	var ln net.Listener
 	if h.listener != nil && cfg.Listen != "" {
-		var lc net.ListenConfig
 		raw, lerr := lc.Listen(ctx, "tcp", cfg.Listen)
 		if lerr != nil {
+			closeDiag()
 			return nil, fmt.Errorf("listen: %w", lerr)
 		}
 		ln = h.listener(raw)
 	}
-	sopts := sources.Options{Config: cfg, Logger: log, Apply: apply, Dial: h.dial, Listener: ln}
+	sopts := sources.Options{
+		Config: cfg, Logger: log, Apply: apply, Dial: h.dial, Listener: ln,
+		Classify: func(err error) string { return string(diag.EndReason(err)) },
+	}
 	if len(cfg.Outputs) > 0 {
 		sopts.Output = out
 	}
@@ -225,9 +318,31 @@ func start(ctx context.Context, cfg config.Config, log *slog.Logger, h hooks) (*
 		if ln != nil {
 			_ = ln.Close()
 		}
+		closeDiag()
 		return nil, err
 	}
+	d.diag.SetCertificateNotAfter(d.m.CertificateNotAfter())
 	return d, nil
+}
+
+// Values of the -events flag.
+const (
+	eventsLifecycle = "lifecycle"
+	eventsAll       = "all"
+	eventsNone      = "none"
+)
+
+// wanted reports whether the -events mode writes ev.
+func wanted(mode string, ev sources.Event) bool {
+	_, update := ev.Body.(peersession.EntryUpdated)
+	switch mode {
+	case eventsAll:
+		return true
+	case eventsLifecycle:
+		return !update
+	default:
+		return false
+	}
 }
 
 // outputDrainTimeout bounds how long shutdown waits for the event writer.
@@ -239,6 +354,9 @@ type daemon struct {
 	snap *snapshot.Store
 	out  *output.Store
 	pub  *publish.Publisher // nil without aggregate outputs
+	diag *diag.Collector
+	// diagLn is the diagnostics listener, nil without one.
+	diagLn net.Listener
 }
 
 // hooks lets tests observe and steer the daemon.
@@ -262,6 +380,9 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, h hoo
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("config", "", "configuration file (JSON, see internal/config)")
 	logLevel := fs.String("log-level", "info", "log level: debug, info, warn, or error")
+	logFormat := fs.String("log-format", "text", "log format: text or json")
+	events := fs.String("events", eventsLifecycle,
+		"stdout event lines: lifecycle (sessions and tables), all (also every entry update, keys included), or none")
 	if err = fs.Parse(args); err != nil {
 		return err
 	}
@@ -275,6 +396,12 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, h hoo
 	if err = level.UnmarshalText([]byte(*logLevel)); err != nil {
 		return fmt.Errorf("-log-level: %w", err)
 	}
+	if *logFormat != "text" && *logFormat != "json" {
+		return fmt.Errorf("-log-format: %q is not text or json", *logFormat)
+	}
+	if *events != eventsLifecycle && *events != eventsAll && *events != eventsNone {
+		return fmt.Errorf("-events: %q is not lifecycle, all, or none", *events)
+	}
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		return err
@@ -282,7 +409,11 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, h hoo
 	if ctx.Err() != nil {
 		return nil // signalled during startup: nothing to shut down yet
 	}
-	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level}))
+	var handler slog.Handler = slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level})
+	if *logFormat == "json" {
+		handler = slog.NewJSONHandler(stderr, &slog.HandlerOptions{Level: level})
+	}
+	log := slog.New(handler)
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -294,12 +425,26 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, h hoo
 	maintained := make(chan struct{})
 	go func() {
 		defer close(maintained)
-		maintain(ctx, m, store, log)
+		maintain(ctx, store, d.diag, log)
 	}()
 	defer func() {
 		cancel()
 		<-maintained
 	}()
+	if d.diagLn != nil {
+		served := make(chan struct{})
+		go func() {
+			defer close(served)
+			if serr := diag.Serve(ctx, d.diagLn, d.diag.Handler()); serr != nil {
+				log.Error("diagnostics listener failed", "err", serr)
+			}
+		}()
+		defer func() {
+			cancel()
+			<-served
+		}()
+		log.Info("diagnostics listening", "address", d.diagLn.Addr().String())
+	}
 	published := make(chan struct{})
 	stopPublishing := make(chan struct{})
 	go func() {
@@ -334,7 +479,10 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, h hoo
 			if werr != nil {
 				continue // keep draining so sessions can finish
 			}
-			if werr = writeEvent(out, ev); werr == nil && len(m.Events()) == 0 {
+			if wanted(*events, ev) {
+				werr = writeEvent(out, ev)
+			}
+			if werr == nil && len(m.Events()) == 0 {
 				werr = out.Flush()
 			}
 			if werr != nil {

@@ -61,9 +61,11 @@
 // address may hold twice as many as there are configured sources (at
 // least 8), so the whole roster can reconnect at once from one address,
 // behind a NAT or on one host. A connection beyond either bound is closed
-// at once (logged at most once a second). So connections from one
-// address, authenticated or not, cannot keep sources connecting from
-// other addresses out of more than that address's share. A process
+// at once. Every inbound refusal before a hello is accepted is counted by
+// cause (Manager.Refused) and logged within a budget per cause (a burst
+// of 10, then one a second). So connections from one address,
+// authenticated or not, cannot keep sources connecting from other
+// addresses out of more than that address's share. A process
 // sharing a source's address (the same host, or the same NAT) can still
 // fill that address's share and delay the inbound sessions of every
 // source behind it (not those this daemon dials) until its connections
@@ -196,6 +198,9 @@ type Options struct {
 	Dial func(ctx context.Context, address string) (net.Conn, error)
 	// Logger receives operational logs. Nil discards them.
 	Logger *slog.Logger
+	// Classify, if non-nil, gives the reason code logged with a session
+	// end or failed connection attempt (the "reason" attribute).
+	Classify func(error) string
 	// Output, if non-nil, is the output store to teach instead of a new
 	// empty one, so that entries published before Start are taught when
 	// the first sessions start. Its tables must be exactly the
@@ -240,6 +245,7 @@ type Manager struct {
 	sessOpts peersession.Options
 	out      *output.Store
 	log      *slog.Logger
+	classify func(error) string
 	apply    func(Event) error
 	dial     func(ctx context.Context, address string) (net.Conn, error)
 	tls      *peertls.Peers // nil for plaintext
@@ -257,10 +263,13 @@ type Manager struct {
 	// perAddress each.
 	pendingFrom map[string]int
 	perAddress  int
-	// refusedPending counts connections refused for lack of a place
-	// in handshake; refusedLogged is when that was last logged.
-	refusedPending uint64
-	refusedLogged  time.Time
+	// refused counts inbound connections refused before they claimed a
+	// source, by cause; logBudget limits how often each cause is logged.
+	refused   [numRefusals]uint64
+	logBudget [numRefusals]struct {
+		tokens float64
+		at     time.Time
+	}
 
 	closeOnce sync.Once
 }
@@ -277,6 +286,10 @@ type slot struct {
 	// queued event; gaps counts them all.
 	gap  bool
 	gaps uint64
+	// delivered is the last session whose SessionUp was queued, and
+	// failed counts connection attempts that ended before a session.
+	delivered uint64
+	failed    uint64
 }
 
 // active is one claimed session.
@@ -382,6 +395,7 @@ func Start(ctx context.Context, opts Options) (*Manager, error) {
 			Refresh:          opts.OutputRefresh,
 		},
 		log:         log,
+		classify:    opts.Classify,
 		dial:        opts.Dial,
 		tls:         peers,
 		ln:          opts.Listener,
@@ -444,6 +458,16 @@ func sameOutputs(s *output.Store, want []output.Table) error {
 		}
 	}
 	return nil
+}
+
+// CertificateNotAfter returns when this daemon's certificate chain stops
+// being valid (peertls.Peers.NotAfter), or the zero time in plaintext
+// mode.
+func (m *Manager) CertificateNotAfter() time.Time {
+	if m.tls == nil {
+		return time.Time{}
+	}
+	return m.tls.NotAfter()
 }
 
 // Addr returns the listener's address, or nil without a listener.
@@ -526,9 +550,14 @@ func (m *Manager) Close() error {
 type SourceStatus struct {
 	// Name is the source name.
 	Name string
-	// Up reports whether a session is current and established.
+	// Up reports whether a session is current, established, and its
+	// SessionUp was queued. A session waiting for room to queue its
+	// SessionUp, or one whose connection closed while its SessionDown
+	// waits, is not up.
 	Up bool
-	// Session is the current (or last) session number; 0 if none yet.
+	// Session is the number of the last session whose SessionUp was
+	// queued, current or not; 0 if none yet. A session whose SessionUp
+	// was never queued is never reported.
 	Session uint64
 	// Direction is the current session's direction, if Up.
 	Direction peersession.Direction
@@ -540,6 +569,11 @@ type SourceStatus struct {
 	// Gaps counts the source's SessionUp and SessionDown events that
 	// were dropped because the event queue stayed full (Event.Gap).
 	Gaps uint64
+	// FailedAttempts counts connections to or from the source that ended
+	// before becoming a session: failed dials, TLS handshakes, and
+	// hellos. Inbound connections refused before they named a source are
+	// counted by Manager.Refused instead.
+	FailedAttempts uint64
 }
 
 // Status returns every source's status, in configuration order.
@@ -549,7 +583,9 @@ func (m *Manager) Status() []SourceStatus {
 	out := make([]SourceStatus, 0, len(m.cfg.Sources))
 	for _, s := range m.cfg.Sources {
 		sl := m.slots[s.Name]
-		st := SourceStatus{Name: s.Name, Session: sl.gen, LastErr: sl.lastErr, Gaps: sl.gaps}
+		st := SourceStatus{
+			Name: s.Name, Session: sl.delivered, LastErr: sl.lastErr, Gaps: sl.gaps, FailedAttempts: sl.failed,
+		}
 		if a := sl.cur; a != nil && a.up {
 			st.Up, st.Direction, st.Stats = true, a.dir, a.conn.Stats()
 		}
@@ -648,10 +684,28 @@ func nudgeConn(c *peersession.Conn) {
 	}
 }
 
-// fault records why a source's attempt or session failed.
+// fault records why a source's session failed.
 func (m *Manager) fault(sl *slot, err error) {
 	m.mu.Lock()
 	sl.lastErr = err
+	m.mu.Unlock()
+}
+
+// reason classifies err for a log line with Options.Classify, or returns
+// "" without one.
+func (m *Manager) reason(err error) string {
+	if m.classify == nil {
+		return ""
+	}
+	return m.classify(err)
+}
+
+// failAttempt records why a connection to or from the source failed
+// before it became a session.
+func (m *Manager) failAttempt(sl *slot, err error) {
+	m.mu.Lock()
+	sl.lastErr = err
+	sl.failed++
 	m.mu.Unlock()
 }
 
@@ -675,9 +729,6 @@ func (m *Manager) run(sl *slot, a *active, up peersession.SessionUp) {
 		})
 		defer t.Stop()
 	}
-	m.mu.Lock()
-	a.up = true
-	m.mu.Unlock()
 	if !m.emitLifecycle(sl, a, up) {
 		return
 	}
@@ -700,7 +751,7 @@ func (m *Manager) run(sl *slot, a *active, up peersession.SessionUp) {
 	case errors.Is(err, context.Canceled) && m.ctx.Err() == nil:
 		err = fmt.Errorf("%w: replaced or disconnected", err)
 	}
-	m.log.Info("session down", "source", sl.name, "session", a.gen, "err", err)
+	m.log.Info("session down", "source", sl.name, "session", a.gen, "reason", m.reason(err), "err", err)
 	m.fault(sl, err)
 	m.emitLifecycle(sl, a, peersession.SessionDown{Err: err, At: time.Now()})
 }
@@ -732,6 +783,11 @@ func (m *Manager) emitLifecycle(sl *slot, a *active, ev peersession.Event) bool 
 		_ = m.apply(e)
 	}
 	queued := m.queue(context.Background(), sl, e, LifecycleWait(m.cfg))
+	if queued && !down {
+		m.mu.Lock()
+		a.up, sl.delivered = true, a.gen
+		m.mu.Unlock()
+	}
 	if !queued {
 		m.mu.Lock()
 		sl.gap = true

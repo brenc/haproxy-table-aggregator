@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -87,22 +88,76 @@ func (m *Manager) releasePending(from string) {
 	}
 }
 
-// refusePending closes a connection that found no place in handshake. It
-// logs at most once a second, with the number refused, so a flood of
-// connections cannot flood the log as well.
+// refusePending closes a connection that found no place in handshake.
 func (m *Manager) refusePending(nc net.Conn) {
 	_ = nc.Close()
+	m.refuse(refusedPending, "too many connections in handshake; closing", "remote", nc.RemoteAddr().String(),
+		"per_address", m.perAddress, "total", maxPendingInbound)
+}
+
+// refusal is why an inbound connection was refused before it claimed a
+// source.
+type refusal int
+
+const (
+	refusedPending refusal = iota
+	refusedTLS
+	refusedHello
+	refusedTimeout
+	numRefusals
+)
+
+// Refused counts the inbound connections refused before they claimed a
+// source, by cause. Nothing in them is attributed to a source: until the
+// hello is accepted, the name a connection claims is unauthenticated.
+type Refused struct {
+	// Pending: no place among the connections in handshake (in total
+	// or for the remote address).
+	Pending uint64
+	// TLS: the TLS handshake failed (no or an untrusted certificate,
+	// or a protocol error).
+	TLS uint64
+	// Hello: the hello was malformed, named no configured source, or
+	// named a source the certificate does not identify.
+	Hello uint64
+	// Timeout: the handshake timeout ran out before the hello.
+	Timeout uint64
+}
+
+// Refused returns the inbound refusal counts.
+func (m *Manager) Refused() Refused {
 	m.mu.Lock()
-	m.refusedPending++
-	n, now := m.refusedPending, time.Now()
-	logIt := now.Sub(m.refusedLogged) >= time.Second
+	defer m.mu.Unlock()
+	r := m.refused
+	return Refused{Pending: r[refusedPending], TLS: r[refusedTLS], Hello: r[refusedHello], Timeout: r[refusedTimeout]}
+}
+
+// Inbound refusal logging is a token bucket per cause: up to
+// refusalLogBurst lines at once, then one a second.
+const refusalLogBurst = 10
+
+// refuse counts an inbound refusal and logs it within the cause's log
+// budget, with the count so far, so that a flood of connections, which
+// need no credentials to make, cannot flood the log as well, while the
+// first refusals of a misconfigured source are all logged.
+func (m *Manager) refuse(why refusal, msg string, args ...any) {
+	m.mu.Lock()
+	m.refused[why]++
+	n, now := m.refused[why], time.Now()
+	b := &m.logBudget[why]
+	if b.at.IsZero() {
+		b.tokens = refusalLogBurst
+	} else {
+		b.tokens = min(refusalLogBurst, b.tokens+now.Sub(b.at).Seconds())
+	}
+	b.at = now
+	logIt := b.tokens >= 1
 	if logIt {
-		m.refusedLogged = now
+		b.tokens--
 	}
 	m.mu.Unlock()
-	if logIt {
-		m.log.Warn("too many connections in handshake; closing", "remote", nc.RemoteAddr().String(),
-			"per_address", m.perAddress, "total", maxPendingInbound, "refused_so_far", n)
+	if logIt && m.ctx.Err() == nil {
+		m.log.Warn(msg, append(args, "refused_so_far", n)...)
 	}
 }
 
@@ -121,9 +176,7 @@ func (m *Manager) serveInbound(nc net.Conn, handshakeDone func()) {
 	if m.tls != nil {
 		tc, err := m.serverHandshake(nc, deadline)
 		if err != nil {
-			if m.ctx.Err() == nil {
-				m.log.Warn("inbound TLS handshake refused", "remote", remote, "err", err)
-			}
+			m.refuse(refusedTLS, "inbound TLS handshake refused", "remote", remote, "reason", "tls", "err", err)
 			return
 		}
 		state := tc.ConnectionState()
@@ -141,7 +194,7 @@ func (m *Manager) serveInbound(nc net.Conn, handshakeDone func()) {
 	}
 	opts := m.sessOpts
 	if opts.HandshakeTimeout = time.Until(deadline); opts.HandshakeTimeout <= 0 {
-		m.log.Warn("inbound handshake timed out", "remote", remote)
+		m.refuse(refusedTimeout, "inbound handshake timed out", "remote", remote, "reason", "timeout")
 		return
 	}
 	pc, err := peersession.NewConn(conn, opts)
@@ -151,9 +204,11 @@ func (m *Manager) serveInbound(nc net.Conn, handshakeDone func()) {
 	}
 	hello, err := pc.ReadHello(m.ctx, authorize)
 	if err != nil {
-		if m.ctx.Err() == nil {
-			m.log.Warn("inbound hello refused", "remote", remote, "err", err)
+		why := refusedHello
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+			why = refusedTimeout
 		}
+		m.refuse(why, "inbound hello refused", "remote", remote, "err", err)
 		return
 	}
 	sl := m.slots[hello.LocalPeer]
@@ -171,7 +226,8 @@ func (m *Manager) serveInbound(nc net.Conn, handshakeDone func()) {
 	defer m.release(sl, a)
 	a.expiry = expiry
 	if err := pc.AcceptHello(a.ctx); err != nil {
-		m.log.Info("inbound handshake failed", "source", sl.name, "remote", remote, "err", err)
+		m.log.Info("inbound handshake failed", "source", sl.name, "remote", remote, "reason", m.reason(err), "err", err)
+		m.failAttempt(sl, err)
 		return
 	}
 	handshakeDone()
@@ -227,8 +283,9 @@ func (m *Manager) dialOnce(sl *slot, address string) bool {
 	nc, err := m.dial(ctx, address)
 	if err != nil {
 		if m.ctx.Err() == nil {
-			m.log.Debug("dial failed", "source", sl.name, "address", address, "err", err)
-			m.fault(sl, err)
+			err = fmt.Errorf("%w: %w", ErrDial, err)
+			m.log.Debug("dial failed", "source", sl.name, "address", address, "reason", m.reason(err), "err", err)
+			m.failAttempt(sl, err)
 		}
 		return false
 	}
@@ -239,8 +296,8 @@ func (m *Manager) dialOnce(sl *slot, address string) bool {
 		tc, terr := m.clientHandshake(ctx, nc, sl.name)
 		if terr != nil {
 			if m.ctx.Err() == nil {
-				m.log.Warn("outbound TLS handshake failed", "source", sl.name, "address", address, "err", terr)
-				m.fault(sl, terr)
+				m.log.Warn("outbound TLS handshake failed", "source", sl.name, "address", address, "reason", m.reason(terr), "err", terr)
+				m.failAttempt(sl, terr)
 			}
 			return false
 		}
@@ -254,15 +311,15 @@ func (m *Manager) dialOnce(sl *slot, address string) bool {
 	}
 	if gerr := pc.Greet(ctx, sl.name); gerr != nil {
 		if m.ctx.Err() == nil {
-			m.log.Warn("outbound handshake failed", "source", sl.name, "address", address, "err", gerr)
-			m.fault(sl, gerr)
+			m.log.Warn("outbound handshake failed", "source", sl.name, "address", address, "reason", m.reason(gerr), "err", gerr)
+			m.failAttempt(sl, gerr)
 		}
 		return false
 	}
 	if m.tls != nil {
 		if eerr := checkExpiry(expiry); eerr != nil {
-			m.log.Warn("outbound session refused", "source", sl.name, "address", address, "err", eerr)
-			m.fault(sl, eerr)
+			m.log.Warn("outbound session refused", "source", sl.name, "address", address, "reason", m.reason(eerr), "err", eerr)
+			m.failAttempt(sl, eerr)
 			return false
 		}
 	}
@@ -277,6 +334,9 @@ func (m *Manager) dialOnce(sl *slot, address string) bool {
 	})
 	return true
 }
+
+// ErrDial wraps every failed outbound TCP connection attempt.
+var ErrDial = errors.New("sources: dial")
 
 // ErrTLS wraps every failed TLS handshake and the end of a session whose
 // certificate validity ended.

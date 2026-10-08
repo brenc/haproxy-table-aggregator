@@ -46,6 +46,12 @@ type sendQueue struct {
 	written atomic.Int64
 	revEnd  int64
 	revGen  uint64
+	// markEnd is the total at the end of the last lease marker queued
+	// and not yet entirely written, if markSet, and markUntil its
+	// deadline (UnixNano; 0 for a revocation) (under mu).
+	markEnd   int64
+	markUntil int64
+	markSet   bool
 
 	queued  atomic.Int64 // bytes queued or being written
 	maxSeen atomic.Int64
@@ -64,7 +70,7 @@ func (c *Conn) startWriter(ctx context.Context) {
 }
 
 // enqueue queues b, which the caller may reuse afterwards. It fails with
-// the writer's error once a write failed, or ErrLimit beyond HardBacklog.
+// the writer's error once a write failed, or ErrBacklog beyond HardBacklog.
 func (c *Conn) enqueue(b []byte) error {
 	q := c.wq
 	if err := q.error(); err != nil {
@@ -72,7 +78,7 @@ func (c *Conn) enqueue(b []byte) error {
 	}
 	n := q.queued.Add(int64(len(b)))
 	if n > HardBacklog {
-		return wrap(ErrLimit, "output backlog of %d bytes exceeds %d: the source is not reading", n, HardBacklog)
+		return wrap(ErrBacklog, "%d bytes exceed %d: the source is not reading", n, HardBacklog)
 	}
 	if n > q.maxSeen.Load() {
 		q.maxSeen.Store(n)
@@ -201,9 +207,37 @@ func (c *Conn) noteWritten(q *sendQueue, n int64) {
 	w := q.written.Add(n)
 	q.mu.Lock()
 	end, gen := q.revEnd, q.revGen
+	c.markerWritten(q, w)
 	q.mu.Unlock()
 	if end > 0 && w >= end {
 		c.markWithdrawn(gen)
+	}
+}
+
+// noteMarker records that a lease marker with deadline until (zero for
+// a revocation) has just been queued (its last byte is the queue's
+// total): Stats.LeaseUntil reports it once it is entirely written.
+func (c *Conn) noteMarker(until time.Time) {
+	q := c.wq
+	var u int64
+	if !until.IsZero() {
+		u = until.UnixNano()
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.markEnd, q.markUntil, q.markSet = q.total, u, true
+	// The writer may already have written those bytes.
+	c.markerWritten(q, q.written.Load())
+}
+
+// markerWritten publishes the pending marker's deadline once w bytes
+// cover it. A marker queued behind an unwritten one replaces it, so under
+// a backlog the reported deadline falls behind and runs out, as the
+// source's own does. Callers hold q.mu.
+func (c *Conn) markerWritten(q *sendQueue, w int64) {
+	if q.markSet && w >= q.markEnd {
+		c.leaseUntil.Store(q.markUntil)
+		q.markSet = false
 	}
 }
 
