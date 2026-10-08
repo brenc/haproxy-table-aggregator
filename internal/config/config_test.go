@@ -92,7 +92,8 @@ func TestInvalid(t *testing.T) {
 	addField := func(field string) string { return edit(`"local_peer": "agg",`, `"local_peer": "agg", `+field+`,`) }
 	cases := map[string]string{
 		"no plaintext switch":        edit(`"insecure_plaintext_loopback_lab": true`, `"insecure_plaintext_loopback_lab": false`),
-		"unknown field":              addField(`"tls": {}`),
+		"unknown field":              addField(`"tls_mode": "on"`),
+		"tls and plaintext switch":   addField(`"tls": {"cert_file": "c", "key_file": "k", "ca_file": "ca"}`),
 		"trailing data":              example + `{}`,
 		"not json":                   `local_peer = agg`,
 		"empty local peer":           edit(`"local_peer": "agg"`, `"local_peer": ""`),
@@ -224,6 +225,108 @@ func TestCheckPlaintextGate(t *testing.T) {
 		mutate(&cc)
 		if err := cc.CheckPlaintextGate(); !errors.Is(err, config.ErrInvalid) {
 			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+const tlsExample = `{
+  "local_peer": "agg",
+  "tls": {"cert_file": "tls/htad.crt", "key_file": "/etc/htad/htad.key", "ca_file": "sources-ca.pem"},
+  "listen": "192.0.2.10:10000",
+  "sources": [
+    {"name": "a", "identity": "a.peers.example"},
+    {"name": "b", "identity": "b.peers.example", "address": "b.peers.example:10002"},
+    {"name": "c", "identity": "c.peers.example", "address": "[2001:db8::c]:10003"}
+  ],
+  "tables": [{"name": "lab_in", "period": "10s"}]
+}`
+
+// TestTLS checks the mutual TLS configuration: addresses off loopback are
+// accepted, every source needs its own identity, and relative files are
+// resolved against the configuration file's directory.
+func TestTLS(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "htad.json")
+	if err := os.WriteFile(path, []byte(tlsExample), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := config.TLS{
+		CertFile: filepath.Join(dir, "tls", "htad.crt"), KeyFile: "/etc/htad/htad.key",
+		CAFile: filepath.Join(dir, "sources-ca.pem"),
+	}
+	if c.TLS == nil || *c.TLS != want || c.InsecurePlaintextLoopbackLab {
+		t.Fatalf("tls %+v, plaintext %v", c.TLS, c.InsecurePlaintextLoopbackLab)
+	}
+	if c.Sources[1] != (config.Source{Name: "b", Address: "b.peers.example:10002", Identity: "b.peers.example"}) {
+		t.Fatalf("sources %+v", c.Sources)
+	}
+	if err := c.CheckTransport(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CheckPlaintextGate(); !errors.Is(err, config.ErrInvalid) {
+		t.Fatalf("plaintext gate with TLS: %v", err)
+	}
+
+	edit := func(old, repl string) string {
+		if !strings.Contains(tlsExample, old) {
+			t.Fatalf("example lacks %q", old)
+		}
+		return strings.Replace(tlsExample, old, repl, 1)
+	}
+	valid := map[string]string{
+		"any-address listen":    edit(`"192.0.2.10:10000"`, `":10000"`),
+		"ipv6 listen":           edit(`"192.0.2.10:10000"`, `"[2001:db8::10]:10000"`),
+		"loopback":              edit(`"192.0.2.10:10000"`, `"127.0.0.1:10000"`),
+		"single-label identity": edit(`"identity": "a.peers.example"`, `"identity": "a"`),
+	}
+	for name, doc := range valid {
+		if _, err := config.Parse([]byte(doc)); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	invalid := map[string]string{
+		"no transport":          edit(`"tls": {"cert_file": "tls/htad.crt", "key_file": "/etc/htad/htad.key", "ca_file": "sources-ca.pem"},`, ``),
+		"tls with plaintext":    edit(`"local_peer": "agg",`, `"local_peer": "agg", "insecure_plaintext_loopback_lab": true,`),
+		"no cert_file":          edit(`"cert_file": "tls/htad.crt", `, ``),
+		"empty key_file":        edit(`"key_file": "/etc/htad/htad.key"`, `"key_file": ""`),
+		"no ca_file":            edit(`, "ca_file": "sources-ca.pem"`, ``),
+		"unknown tls key":       edit(`"ca_file"`, `"crl_file": "x", "ca_file"`),
+		"missing identity":      edit(`{"name": "a", "identity": "a.peers.example"}`, `{"name": "a"}`),
+		"shared identity":       edit(`"identity": "b.peers.example"`, `"identity": "a.peers.example"`),
+		"wildcard identity":     edit(`"identity": "a.peers.example"`, `"identity": "*.peers.example"`),
+		"ip identity":           edit(`"identity": "a.peers.example"`, `"identity": "192.0.2.11"`),
+		"upper-case identity":   edit(`"identity": "a.peers.example"`, `"identity": "A.peers.example"`),
+		"trailing-dot identity": edit(`"identity": "a.peers.example"`, `"identity": "a.peers.example."`),
+		"bad label":             edit(`"identity": "a.peers.example"`, `"identity": "a.-peers.example"`),
+		"hostname listen":       edit(`"192.0.2.10:10000"`, `"agg.peers.example:10000"`),
+		"source port 0":         edit(`"b.peers.example:10002"`, `"b.peers.example:0"`),
+		"bad source host":       edit(`"b.peers.example:10002"`, `"b_peers:10002"`),
+		"source without port":   edit(`"b.peers.example:10002"`, `"b.peers.example"`),
+	}
+	for name, doc := range invalid {
+		if _, err := config.Parse([]byte(doc)); !errors.Is(err, config.ErrInvalid) {
+			t.Errorf("%s: accepted: %v", name, err)
+		}
+	}
+	plainIdentity := strings.Replace(example, `{"name": "a"}`, `{"name": "a", "identity": "a.peers.example"}`, 1)
+	if _, err := config.Parse([]byte(plainIdentity)); !errors.Is(err, config.ErrInvalid) {
+		t.Errorf("identity in plaintext mode accepted: %v", err)
+	}
+
+	for name, mutate := range map[string]func(*config.Config){
+		"plaintext switch too": func(c *config.Config) { c.InsecurePlaintextLoopbackLab = true },
+		"empty identity":       func(c *config.Config) { c.Sources[0].Identity = "" },
+		"shared identity":      func(c *config.Config) { c.Sources[1].Identity = c.Sources[0].Identity },
+	} {
+		cc := c
+		cc.Sources = append([]config.Source(nil), c.Sources...)
+		mutate(&cc)
+		if err := cc.CheckTransport(); !errors.Is(err, config.ErrInvalid) {
+			t.Errorf("CheckTransport, %s: %v", name, err)
 		}
 	}
 }

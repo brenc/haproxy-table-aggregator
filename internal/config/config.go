@@ -1,14 +1,48 @@
 // Package config loads and validates the aggregator daemon's configuration:
-// a strict JSON document naming the local peer identity, the optional
-// listen address, the explicit source peers, the input tables, the output
-// tables, and session timing. Nothing is discovered from the environment.
+// a strict JSON document naming the local peer identity, the peers
+// transport, the optional listen address, the explicit source peers, the
+// input tables, the output tables, and session timing. Nothing is
+// discovered from the environment.
 //
-// Until mutual TLS exists (phase 13), every peers session is plaintext, so a
-// configuration is accepted only when it sets the explicit isolated-lab
-// switch "insecure_plaintext_loopback_lab" and every address is a loopback
-// IP literal.
+// # Transport
 //
-// Example:
+// Every peers session uses mutual TLS unless the configuration explicitly
+// selects the isolated-lab plaintext mode; exactly one of the two must be
+// configured, and there is no default.
+//
+// With "tls", the daemon presents cert_file/key_file, trusts the CA
+// certificates in ca_file for source certificates, and binds each source
+// to the one certificate identity (a DNS subjectAltName) given as its
+// "identity"; the policy is documented in package peertls. Addresses may
+// then be anywhere: listen is an IP literal (or empty host for every
+// address) with a port, a source address an IP literal or a host name
+// with a port. Relative file names are resolved against the directory of
+// the configuration file. The files are read when the daemon starts, so a
+// replaced certificate or key takes effect at the next restart.
+//
+//	{
+//	  "local_peer": "agg",
+//	  "tls": {
+//	    "cert_file": "/etc/htad/tls/htad.crt",
+//	    "key_file": "/etc/htad/tls/htad.key",
+//	    "ca_file": "/etc/htad/tls/sources-ca.pem"
+//	  },
+//	  "listen": "192.0.2.10:10000",
+//	  "sources": [
+//	    {"name": "a", "identity": "a.peers.example"},
+//	    {"name": "b", "identity": "b.peers.example", "address": "192.0.2.12:10002"}
+//	  ],
+//	  "tables": [{"name": "req_in", "period": "10s"}],
+//	  "outputs": [
+//	    {"name": "req_agg", "kind": "aggregate", "input": "req_in", "expire": "30s"},
+//	    {"name": "req_meta", "kind": "metadata", "expire": "2s"}
+//	  ]
+//	}
+//
+// Plaintext is accepted only with the explicit isolated-lab switch
+// "insecure_plaintext_loopback_lab", no "tls" block, no source identity,
+// and every address a loopback IP literal: plaintext can never be enabled
+// off loopback, by default or otherwise.
 //
 //	{
 //	  "local_peer": "agg",
@@ -24,6 +58,8 @@
 //	    {"name": "lab_meta", "kind": "metadata", "expire": "2s"}
 //	  ]
 //	}
+//
+// # Tables
 //
 // Output tables are optional; their layout is fixed by package output.
 // Each must match the source's own stick table of that name (gpt(4) and
@@ -46,6 +82,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -112,14 +149,18 @@ var ErrInvalid = errors.New("config: invalid configuration")
 // field is filled in, defaults included.
 type Config struct {
 	// InsecurePlaintextLoopbackLab records the explicit switch that
-	// permits plaintext sessions on loopback; see CheckPlaintextGate.
+	// permits plaintext sessions on loopback; see CheckTransport. It is
+	// set exactly when TLS is nil.
 	InsecurePlaintextLoopbackLab bool
+	// TLS is the mutual TLS configuration of every session, or nil for
+	// the isolated loopback lab's plaintext.
+	TLS *TLS
 	// LocalPeer is this daemon's peer name: the name HAProxy configures
 	// for it as a "server" in its peers section, and the name it sends in
 	// its own hellos.
 	LocalPeer string
-	// Listen is the loopback address accepting sessions that sources
-	// open, or empty for none.
+	// Listen is the address accepting sessions that sources open, or
+	// empty for none: a loopback IP literal in plaintext mode.
 	Listen string
 	// Sources are the configured source peers, in file order.
 	Sources []Source
@@ -175,6 +216,22 @@ type Source struct {
 	// Address is the source's peers bind (host:port) that the daemon
 	// dials, or empty when the daemon only accepts sessions from it.
 	Address string
+	// Identity is, with TLS, the DNS name the source's certificate must
+	// carry (see package peertls); empty in plaintext mode.
+	Identity string
+}
+
+// TLS names the credential files of mutual TLS sessions. Paths are as
+// Load resolved them.
+type TLS struct {
+	// CertFile is this daemon's PEM certificate, optionally followed by
+	// intermediate CA certificates.
+	CertFile string
+	// KeyFile is the PEM private key of CertFile.
+	KeyFile string
+	// CAFile holds the PEM CA certificates that issue source
+	// certificates.
+	CAFile string
 }
 
 // Table is one input table, identified by its HAProxy table name.
@@ -245,6 +302,7 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 type File struct {
 	LocalPeer                    string       `json:"local_peer"`
 	InsecurePlaintextLoopbackLab bool         `json:"insecure_plaintext_loopback_lab"`
+	TLS                          *FileTLS     `json:"tls"`
 	Listen                       string       `json:"listen"`
 	Sources                      []FileSource `json:"sources"`
 	Tables                       []FileTable  `json:"tables"`
@@ -264,8 +322,16 @@ type File struct {
 
 // FileSource is one entry of File.Sources.
 type FileSource struct {
-	Name    string `json:"name"`
-	Address string `json:"address"`
+	Name     string `json:"name"`
+	Address  string `json:"address"`
+	Identity string `json:"identity"`
+}
+
+// FileTLS is File.TLS.
+type FileTLS struct {
+	CertFile string `json:"cert_file"`
+	KeyFile  string `json:"key_file"`
+	CAFile   string `json:"ca_file"`
 }
 
 // FileTable is one entry of File.Tables.
@@ -282,7 +348,9 @@ type FileOutput struct {
 	Expire *Duration `json:"expire"`
 }
 
-// Load reads and validates the configuration file at path.
+// Load reads and validates the configuration file at path. Relative TLS
+// file names are resolved against the file's directory; the TLS files
+// themselves are not read here (see package peertls).
 func Load(path string) (Config, error) {
 	f, err := os.Open(path) //nolint:gosec // G304: the operator names the config file.
 	if err != nil {
@@ -296,7 +364,19 @@ func Load(path string) (Config, error) {
 	if len(b) > MaxFileSize {
 		return Config{}, fmt.Errorf("%w: file exceeds %d bytes", ErrInvalid, MaxFileSize)
 	}
-	return Parse(b)
+	c, err := Parse(b)
+	if err != nil {
+		return Config{}, err
+	}
+	if c.TLS != nil {
+		dir := filepath.Dir(path)
+		for _, p := range []*string{&c.TLS.CertFile, &c.TLS.KeyFile, &c.TLS.CAFile} {
+			if !filepath.IsAbs(*p) {
+				*p = filepath.Join(dir, *p)
+			}
+		}
+	}
+	return c, nil
 }
 
 // Parse decodes and validates a JSON configuration. Unknown fields,
@@ -384,16 +464,32 @@ func invalid(format string, args ...any) error {
 
 // Validate checks f and returns the configuration with defaults applied.
 func (f File) Validate() (Config, error) {
-	if !f.InsecurePlaintextLoopbackLab {
-		return Config{}, invalid("mutual TLS is not implemented yet, so peers sessions are plaintext; " +
-			"set insecure_plaintext_loopback_lab to true to run an isolated loopback lab")
+	switch {
+	case f.TLS != nil && f.InsecurePlaintextLoopbackLab:
+		return Config{}, invalid("tls and insecure_plaintext_loopback_lab are mutually exclusive; " +
+			"remove the plaintext switch to use mutual TLS")
+	case f.TLS == nil && !f.InsecurePlaintextLoopbackLab:
+		return Config{}, invalid("peers sessions need mutual TLS: configure tls (cert_file, key_file, ca_file) " +
+			"and an identity per source; plaintext is only for an isolated loopback lab, with " +
+			"insecure_plaintext_loopback_lab set to true")
 	}
 	if _, err := peerwire.ParsePeerNameLine([]byte(f.LocalPeer)); err != nil {
 		return Config{}, invalid("local_peer: %v", err)
 	}
-	c := Config{LocalPeer: f.LocalPeer, InsecurePlaintextLoopbackLab: true}
+	c := Config{LocalPeer: f.LocalPeer, InsecurePlaintextLoopbackLab: f.TLS == nil}
+	if f.TLS != nil {
+		t := TLS(*f.TLS)
+		for _, v := range []struct{ name, path string }{
+			{"cert_file", t.CertFile}, {"key_file", t.KeyFile}, {"ca_file", t.CAFile},
+		} {
+			if v.path == "" {
+				return Config{}, invalid("tls.%s: required", v.name)
+			}
+		}
+		c.TLS = &t
+	}
 	if f.Listen != "" {
-		if err := checkLoopback(f.Listen, true); err != nil {
+		if err := c.checkAddr(f.Listen, true); err != nil {
 			return Config{}, invalid("listen: %v", err)
 		}
 		c.Listen = f.Listen
@@ -417,7 +513,7 @@ func (c *Config) addSources(sources []FileSource) error {
 	if len(sources) == 0 || len(sources) > MaxSources {
 		return invalid("sources: need 1 to %d sources, have %d", MaxSources, len(sources))
 	}
-	seen := map[string]bool{}
+	seen, ids := map[string]bool{}, map[string]string{}
 	for i, s := range sources {
 		if _, err := peerwire.ParsePeerNameLine([]byte(s.Name)); err != nil {
 			return invalid("sources[%d].name: %v", i, err)
@@ -433,8 +529,24 @@ func (c *Config) addSources(sources []FileSource) error {
 			if c.Listen == "" {
 				return invalid("sources[%d]: no address and no listen address, so no session could ever reach it", i)
 			}
-		} else if err := checkLoopback(s.Address, false); err != nil {
+		} else if err := c.checkAddr(s.Address, false); err != nil {
 			return invalid("sources[%d].address: %v", i, err)
+		}
+		switch {
+		case c.TLS == nil && s.Identity != "":
+			return invalid("sources[%d].identity: only meaningful with tls; plaintext sessions authenticate nothing", i)
+		case c.TLS != nil && s.Identity == "":
+			return invalid("sources[%d].identity: required with tls: the DNS name the source's certificate "+
+				"must carry", i)
+		case c.TLS != nil:
+			if err := CheckIdentity(s.Identity); err != nil {
+				return invalid("sources[%d].identity: %v", i, err)
+			}
+			if other, dup := ids[s.Identity]; dup {
+				return invalid("sources[%d].identity: %q is already source %q's; each certificate identity "+
+					"belongs to one source", i, s.Identity, other)
+			}
+			ids[s.Identity] = s.Name
 		}
 		c.Sources = append(c.Sources, Source(s))
 	}
@@ -602,11 +714,38 @@ func (c *Config) setTiming(f File) error {
 	return nil
 }
 
-// CheckPlaintextGate re-checks, on a Config that may not have come from
-// Validate, the rule every plaintext session depends on until mutual TLS
-// exists: the explicit lab switch is set, and the listen address and every
-// source address are loopback IP literals. Errors wrap ErrInvalid.
+// CheckTransport re-checks, on a Config that may not have come from
+// Validate, the transport rules every session depends on: with TLS, the
+// plaintext switch is off and every source has its own non-empty
+// identity; without it, CheckPlaintextGate holds. Errors wrap ErrInvalid.
+func (c *Config) CheckTransport() error {
+	if c.TLS == nil {
+		return c.CheckPlaintextGate()
+	}
+	if c.InsecurePlaintextLoopbackLab {
+		return invalid("TLS and InsecurePlaintextLoopbackLab are mutually exclusive")
+	}
+	ids := map[string]bool{}
+	for i, s := range c.Sources {
+		if err := CheckIdentity(s.Identity); err != nil {
+			return invalid("sources[%d].identity: %v", i, err)
+		}
+		if ids[s.Identity] {
+			return invalid("sources[%d].identity: %q repeated", i, s.Identity)
+		}
+		ids[s.Identity] = true
+	}
+	return nil
+}
+
+// CheckPlaintextGate re-checks the rule every plaintext session depends
+// on: TLS is not configured, the explicit lab switch is set, and the
+// listen address and every source address are loopback IP literals.
+// Errors wrap ErrInvalid.
 func (c *Config) CheckPlaintextGate() error {
+	if c.TLS != nil {
+		return invalid("plaintext peers sessions with TLS configured")
+	}
 	if !c.InsecurePlaintextLoopbackLab {
 		return invalid("plaintext peers sessions need InsecurePlaintextLoopbackLab")
 	}
@@ -629,6 +768,72 @@ func (c *Config) CheckPlaintextGate() error {
 // of 0 (an ephemeral port) is allowed only for a listen address.
 func CheckLoopbackAddr(hostport string, listen bool) error {
 	return checkLoopback(hostport, listen)
+}
+
+// checkAddr checks a listen or source address for the configured
+// transport: loopback only in plaintext mode; with TLS, a listen address
+// is an IP literal or empty host, a source address an IP literal or a
+// host name. A port of 0 is allowed only for a listen address.
+func (c *Config) checkAddr(hostport string, listen bool) error {
+	if c.TLS == nil {
+		return checkLoopback(hostport, listen)
+	}
+	host, portS, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return err
+	}
+	port, err := strconv.ParseUint(portS, 10, 16)
+	if err != nil {
+		return fmt.Errorf("port %q: %w", portS, err)
+	}
+	if port == 0 && !listen {
+		return errors.New("port 0")
+	}
+	if host == "" && listen {
+		return nil
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return nil
+	}
+	if listen {
+		return fmt.Errorf("host %q must be an IP literal or empty", host)
+	}
+	if err := checkHostname(host); err != nil {
+		return fmt.Errorf("host %q: %w", host, err)
+	}
+	return nil
+}
+
+// CheckIdentity requires a source certificate identity: a lowercase DNS
+// name without a wildcard or trailing dot that is not an IP address.
+func CheckIdentity(id string) error {
+	if id == "" {
+		return errors.New("empty identity")
+	}
+	if _, err := netip.ParseAddr(id); err == nil {
+		return fmt.Errorf("%q is an IP address; identities are DNS names", id)
+	}
+	if strings.ToLower(id) != id {
+		return fmt.Errorf("%q must be lowercase", id)
+	}
+	return checkHostname(id)
+}
+
+func checkHostname(h string) error {
+	if len(h) > 253 {
+		return errors.New("longer than 253 bytes")
+	}
+	for label := range strings.SplitSeq(h, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return fmt.Errorf("%q is not a DNS name", h)
+		}
+		for _, r := range label {
+			if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '-' {
+				return fmt.Errorf("%q is not a DNS name", h)
+			}
+		}
+	}
+	return nil
 }
 
 func checkLoopback(hostport string, listen bool) error {

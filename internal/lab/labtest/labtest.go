@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/brenc/haproxy-table-aggregator/internal/lab"
+	"github.com/brenc/haproxy-table-aggregator/internal/peertls/peertlstest"
 )
 
 // Environment variable names read by this package.
@@ -100,4 +101,17 @@ func checkRecord(tb testing.TB, rec lab.RunRecord) {
 		}
 		tb.Logf("run record: %s", path)
 	}
+}
+
+// PeerTLS returns the lab's mutual TLS configuration for a credential
+// set made by peertlstest: each node presents its source certificate and
+// trusts the aggregator CA and its own.
+func PeerTLS(set *peertlstest.Set) *lab.PeerTLS {
+	p := &lab.PeerTLS{AggIdentity: set.AggIdentity, Nodes: map[string]lab.NodeTLS{}}
+	for _, name := range set.Sources() {
+		p.Nodes[name] = lab.NodeTLS{
+			Cert: set.SourceCert(name), CAFile: set.SourceTrust(name), Identity: set.Identities[name],
+		}
+	}
+	return p
 }

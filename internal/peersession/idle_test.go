@@ -60,7 +60,7 @@ func TestSlowSinkIsNotIdle(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if _, err = pc.ReadHello(ctx, func(string) bool { return true }); err != nil {
+	if _, err = pc.ReadHello(ctx, func(string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if err = pc.AcceptHello(ctx); err != nil {

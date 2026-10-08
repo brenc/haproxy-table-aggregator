@@ -17,8 +17,32 @@
 // Logs go to stderr. SIGINT or SIGTERM revokes the lease, waits at most
 // 500 ms for every session to write the revocation, closes every session,
 // and exits 0. The configuration format is documented in
-// internal/config; plaintext sessions require its explicit isolated
-// loopback lab switch.
+// internal/config.
+//
+// Peers sessions use mutual TLS with explicit per-source certificate
+// identities (the policy is in internal/peertls); plaintext requires the
+// configuration's explicit isolated loopback lab switch and is refused
+// off loopback. Both ends verify each other, with a different scope:
+// htad binds each source's certificate name to its peer name, while
+// stock HAProxy, accepting a connection, checks only that the certificate
+// comes from a CA it trusts (the aggregator's CA, or its own CA, which its
+// reload handover needs). So a party holding a node's own private key can
+// pose as the aggregator to that node alone; see internal/peertls.
+// Certificates are replaced by restarting:
+//
+//   - This daemon's certificate, key, or trusted source CAs: replace the
+//     files and restart htad. The files are read only at startup (an
+//     unusable or expired certificate fails the start); the restart
+//     revokes authority and rebuilds every source from a full resync,
+//     as any restart does, before granting it again.
+//   - A source's certificate: replace the files HAProxy references and
+//     reload (or restart) that HAProxy. Its new process connects with
+//     the new certificate, and the source recovers through the ordinary
+//     reconnect and resync path; other sources are not affected.
+//   - Replace a certificate before it expires: an expired certificate is
+//     refused at the next connection, and the source (or every source,
+//     for this daemon's certificate) stays unavailable, falling back to
+//     local protection, until it is replaced.
 package main
 
 import (

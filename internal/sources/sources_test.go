@@ -478,7 +478,7 @@ func TestStaleInbound(t *testing.T) {
 	gate := newGate(listen(t))
 	cfg := fastConfig(config.Source{Name: "a", Address: srv.addr()})
 	in := dialFake(t, gate.Addr().String())
-	in.hello(peerwire.ProtocolVersion, "agg", "a")
+	in.hello(peerwire.ProtocolVersion, "a")
 	dial := func(ctx context.Context, addr string) (net.Conn, error) {
 		<-gate.accepted
 		var d net.Dialer
@@ -499,7 +499,7 @@ func TestStaleInbound(t *testing.T) {
 		t.Fatalf("events:\n%s", describe(evs))
 	}
 	late := dialFake(t, gate.Addr().String())
-	late.hello(peerwire.ProtocolVersion, "agg", "a")
+	late.hello(peerwire.ProtocolVersion, "a")
 	if l, ok := late.line(); ok {
 		t.Fatalf("inbound connection during an outbound session got %q", l)
 	}

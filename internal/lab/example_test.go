@@ -10,6 +10,7 @@ import (
 
 	"github.com/brenc/haproxy-table-aggregator/internal/config"
 	"github.com/brenc/haproxy-table-aggregator/internal/output"
+	"github.com/brenc/haproxy-table-aggregator/internal/peertls/peertlstest"
 )
 
 // exampleDir holds the two-proxy example configurations.
@@ -87,10 +88,13 @@ func TestRenderEnforcement(t *testing.T) {
 }
 
 // TestExampleConfigs checks the two-proxy example: htad.json loads and
-// names the tables the HAProxy files declare, each HAProxy file makes
-// exactly the lab listener's enforcement decisions (with limit 100), and,
-// with HTA_HAPROXY set, each passes the stock configuration check with
-// zero-warning.
+// names the tables the HAProxy files declare, its sources' addresses and
+// certificate identities are the ones the HAProxy files bind and verify,
+// each HAProxy file makes exactly the lab listener's enforcement
+// decisions (with limit 100), no example file holds credentials (only
+// file references), and, with HTA_HAPROXY set, each passes the stock
+// configuration check with zero-warning, using disposable credentials
+// generated for the example's names.
 func TestExampleConfigs(t *testing.T) {
 	cfg, err := config.Load(filepath.Join(exampleDir, "htad.json"))
 	if err != nil {
@@ -101,6 +105,31 @@ func TestExampleConfigs(t *testing.T) {
 		cfg.Outputs[0].Expire != 30*time.Second || cfg.Outputs[1].Name != "req_meta" ||
 		cfg.Outputs[1].Kind != output.KindMetadata || cfg.Outputs[1].Expire != output.MaxLease {
 		t.Fatalf("htad.json: %+v", cfg)
+	}
+	if cfg.TLS == nil || cfg.InsecurePlaintextLoopbackLab {
+		t.Fatalf("htad.json is not a mutual TLS configuration: %+v", cfg)
+	}
+	entries, err := os.ReadDir(exampleDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, en := range entries {
+		b, rerr := os.ReadFile(filepath.Join(exampleDir, en.Name()))
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		if strings.Contains(string(b), "-----BEGIN") {
+			t.Errorf("%s embeds PEM data; examples hold file references only", en.Name())
+		}
+	}
+	const aggIdentity = "htad.peers.example"
+	ids := map[string]string{}
+	for _, s := range cfg.Sources {
+		ids[s.Name] = s.Identity
+	}
+	set, err := peertlstest.NewSet(t.TempDir(), aggIdentity, ids)
+	if err != nil {
+		t.Fatal(err)
 	}
 	want := enforceLines(t, 100)
 	haproxy := os.Getenv("HTA_HAPROXY")
@@ -122,9 +151,18 @@ func TestExampleConfigs(t *testing.T) {
 		if strings.Join(got, "\n") != strings.Join(want, "\n") {
 			t.Errorf("%s decides with\n%s\nwant the lab's\n%s", path, strings.Join(got, "\n"), strings.Join(want, "\n"))
 		}
+		src, ok := cfg.Source(node)
+		if !ok {
+			t.Fatalf("htad.json has no source %s", node)
+		}
+		const ssl = " ssl crt /etc/haproxy/peers/peer.pem ca-file /etc/haproxy/peers/trust.pem verify required " +
+			"ssl-min-ver TLSv1.3\n"
+		listen, _, _ := strings.Cut(cfg.Listen, ":")
 		for _, w := range []string{
 			"    localpeer " + node + "\n",
-			"    server " + node + "\n    server agg 127.0.0.1:10000\n",
+			"    bind " + src.Address + ssl + "    default-server" + ssl,
+			"    server " + node + " verifyhost " + src.Identity + "\n" +
+				"    server agg " + listen + ":10000 verifyhost " + aggIdentity + "\n",
 			"backend req_in\n    stick-table type ipv6 size 1m expire 30s store http_req_cnt,http_req_rate(10s) peers agg\n",
 			"backend req_agg\n    stick-table type ipv6 size 1m expire 30s store gpt(4) peers agg\n",
 			"backend req_meta\n    stick-table type ipv6 size 16 expire 2s store gpt(4) peers agg\n",
@@ -134,9 +172,6 @@ func TestExampleConfigs(t *testing.T) {
 				t.Errorf("%s lacks %q", path, w)
 			}
 		}
-		if src, ok := cfg.Source(node); !ok || !strings.Contains(doc, "    bind "+src.Address+"\n") {
-			t.Errorf("%s: peers bind is not htad.json's source address %+v", path, src)
-		}
 		if n := strings.Count(doc, "track-sc"); n != 1 {
 			t.Errorf("%s tracks %d times; only the input may be tracked", path, n)
 		}
@@ -145,6 +180,8 @@ func TestExampleConfigs(t *testing.T) {
 		}
 		checked := filepath.Join(t.TempDir(), "haproxy-"+node+".cfg")
 		zw := strings.Replace(doc, "\nglobal\n", "\nglobal\n    zero-warning\n", 1)
+		zw = strings.NewReplacer("/etc/haproxy/peers/peer.pem", set.SourceCert(node),
+			"/etc/haproxy/peers/trust.pem", set.SourceTrust(node)).Replace(zw)
 		if werr := os.WriteFile(checked, []byte(zw), 0o600); werr != nil {
 			t.Fatal(werr)
 		}

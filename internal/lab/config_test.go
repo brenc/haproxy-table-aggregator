@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/brenc/haproxy-table-aggregator/internal/output"
+	"github.com/brenc/haproxy-table-aggregator/internal/peertls/peertlstest"
 )
 
 func TestRenderAggregatorPeers(t *testing.T) {
@@ -57,6 +58,20 @@ func TestRenderAggregatorPeers(t *testing.T) {
 	if strings.Index(string(cfg), "backend "+OutputTable) < strings.Index(string(cfg), "backend "+LabTable) {
 		t.Error("output tables declared first without OutputFirst")
 	}
+	tlsAgg := withTLS(withAgg, &NodeTLS{Cert: "/c/a.pem", CAFile: "/c/a-trust.pem", Identity: "a.example"})
+	tlsCfg, err := renderConfig(tlsAgg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssl := " ssl crt /c/a.pem ca-file /c/a-trust.pem verify required ssl-min-ver TLSv1.3\n"
+	if want := "peers agg\n" +
+		"    # Mutual TLS: accepted connections must present a certificate from\n" +
+		"    # a CA in the ca-file (the aggregator's and this node's own, for the\n" +
+		"    # reload handover); outgoing ones check the peer's name too.\n" +
+		"    bind fd@6" + ssl + "    default-server" + ssl +
+		"    server a verifyhost a.example\n    server agg 127.0.0.1:9 verifyhost agg.example\n"; !strings.Contains(string(tlsCfg), want) {
+		t.Errorf("TLS config lacks %q:\n%s", want, tlsCfg)
+	}
 	withAgg.OutputFirst = true
 	first, err := renderConfig(withAgg)
 	if err != nil {
@@ -75,6 +90,11 @@ func testParams(lab, prod, proxy string) configParams {
 		ProxyTable: ProxyTable, ClientHdr: ClientHeader, NodeHdr: NodeHeader, ListenerHdr: ListenerHeader,
 		KeyHdr: KeyHeader, LookupHdr: LookupHeader, PIDHdr: PIDHeader,
 	}
+}
+
+func withTLS(p configParams, n *NodeTLS) configParams {
+	p.TLS, p.AggIdentity = n, "agg.example"
+	return p
 }
 
 func withAggregator(p configParams, peers, probe string) configParams {
@@ -109,9 +129,17 @@ func TestConfigValidates(t *testing.T) {
 	sideLast.SideLast = true
 	sideOnly := base
 	sideOnly.SideBind, sideOnly.SideTable = side.SideBind, SideTable
+	set, err := peertlstest.NewLabSet(t.TempDir(), "agg", "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mtls := withTLS(enforcing, &NodeTLS{Cert: set.SourceCert("a"), CAFile: set.SourceTrust("a"), Identity: set.Identities["a"]})
+	mtlsUnix := mtls
+	mtlsUnix.PeersBind = filepath.Join(t.TempDir(), "peers.sock")
 	for name, p := range map[string]configParams{
 		"plain": base, "aggregator": agg, "output first": first, "enforcing": enforcing,
 		"side peers": side, "side peers only": sideOnly, "side table last": sideLast,
+		"mutual TLS": mtls, "mutual TLS on a Unix socket": mtlsUnix,
 	} {
 		cfg, err := renderConfig(p)
 		if err != nil {
@@ -153,6 +181,16 @@ func TestValidateAggregator(t *testing.T) {
 	}
 	if err := validateAggregator(&Aggregator{Name: "agg", NodeAddrs: map[string]string{"a": "127.0.0.1:1", "b": "[::1]:2"}}, nodes); err != nil {
 		t.Errorf("per-node addresses: %v", err)
+	}
+	good := NodeTLS{Cert: "/c.pem", CAFile: "/ca.pem", Identity: "a.example"}
+	for name, p := range map[string]*PeerTLS{
+		"no aggregator identity": {Nodes: map[string]NodeTLS{"a": good, "b": good}},
+		"node missing":           {AggIdentity: "agg.example", Nodes: map[string]NodeTLS{"a": good}},
+		"spaced file":            {AggIdentity: "agg.example", Nodes: map[string]NodeTLS{"a": good, "b": {Cert: "/c d.pem", CAFile: "/ca.pem", Identity: "b"}}},
+	} {
+		if err := validateAggregator(&Aggregator{Name: "agg", Addr: "127.0.0.1:1", TLS: p}, nodes); err == nil {
+			t.Errorf("TLS %s: accepted", name)
+		}
 	}
 }
 

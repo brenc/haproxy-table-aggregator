@@ -1,10 +1,14 @@
 {
   "local_peer": "agg",
-  "insecure_plaintext_loopback_lab": true,
-  "listen": "127.0.0.1:10000",
+  "tls": {
+    "cert_file": "/etc/htad/tls/htad.crt",
+    "key_file": "/etc/htad/tls/htad.key",
+    "ca_file": "/etc/htad/tls/sources-ca.pem"
+  },
+  "listen": "192.0.2.10:10000",
   "sources": [
-    {"name": "a", "address": "127.0.0.1:10001"},
-    {"name": "b", "address": "127.0.0.1:10002"}
+    {"name": "a", "identity": "a.peers.example", "address": "192.0.2.11:10001"},
+    {"name": "b", "identity": "b.peers.example", "address": "192.0.2.12:10002"}
   ],
   "tables": [{"name": "req_in", "period": "10s"}],
   "outputs": [

@@ -672,14 +672,15 @@ func minTime(a, b time.Time) time.Time {
 // Like HAProxy, it judges each line as it arrives and answers the first
 // problem with its status code: 501 for a malformed protocol line or
 // sender line, 502 for any version but 2.1, 503 when the hello is not
-// addressed to LocalPeer, and 504 when known rejects the sender's name.
+// addressed to LocalPeer, and 504 when authorize rejects the sender's
+// name (its error becomes the HandshakeError's cause).
 // It does not send a status on success; call AcceptHello, or close the
 // connection to refuse it silently.
 //
 // Version 2.0, which HAProxy accepts as a downgrade without timed
 // updates, is refused: the lifetime semantics this service relies on need
 // them, and stock HAProxy announces 2.1.
-func (c *Conn) ReadHello(ctx context.Context, known func(name string) bool) (peerwire.Hello, error) {
+func (c *Conn) ReadHello(ctx context.Context, authorize func(name string) error) (peerwire.Hello, error) {
 	defer c.watch(ctx)()
 	c.phase.Store(uint32(PhaseHello))
 	first, err := c.line(ctx, "protocol line")
@@ -713,9 +714,9 @@ func (c *Conn) ReadHello(ctx context.Context, known func(name string) bool) (pee
 	if err != nil {
 		return peerwire.Hello{}, c.reject(ctx, peerwire.StatusProtocolError, "malformed sender line", err)
 	}
-	if !known(name) {
+	if aerr := authorize(name); aerr != nil {
 		return peerwire.Hello{}, c.reject(ctx, peerwire.StatusUnknownPeer,
-			fmt.Sprintf("sender %q is not a configured source", boundedName([]byte(name))), nil)
+			fmt.Sprintf("sender %q refused", boundedName([]byte(name))), aerr)
 	}
 	return peerwire.Hello{
 		Version: v, RemotePeer: c.opts.LocalPeer, LocalPeer: name, PID: pid, RelativePID: rel,

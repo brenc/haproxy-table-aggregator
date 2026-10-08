@@ -3,7 +3,9 @@ package sources
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"sync"
@@ -47,18 +49,50 @@ func (m *Manager) acceptLoop() {
 	}
 }
 
-// serveInbound validates a source's hello, makes the connection the
-// source's session, and runs it. handshakeDone releases the connection's
-// place among the connections in handshake.
+// serveInbound authenticates the connection (with TLS), validates the
+// source's hello, makes the connection the source's session, and runs it.
+// One handshake timeout, from acceptance, bounds the TLS handshake and
+// the hello together. handshakeDone releases the connection's place among
+// the connections in handshake.
 func (m *Manager) serveInbound(nc net.Conn, handshakeDone func()) {
 	defer func() { _ = nc.Close() }()
+	deadline := time.Now().Add(m.cfg.HandshakeTimeout)
 	remote := nc.RemoteAddr().String()
-	pc, err := peersession.NewConn(nc, m.sessOpts)
+	authorize := m.known
+	conn := nc
+	var expiry time.Time
+	if m.tls != nil {
+		tc, err := m.serverHandshake(nc, deadline)
+		if err != nil {
+			if m.ctx.Err() == nil {
+				m.log.Warn("inbound TLS handshake refused", "remote", remote, "err", err)
+			}
+			return
+		}
+		state := tc.ConnectionState()
+		expiry = m.tls.SessionExpiry(state)
+		authorize = func(name string) error {
+			if err := m.known(name); err != nil {
+				return err
+			}
+			if err := m.tls.Authorize(state, name); err != nil {
+				return err
+			}
+			return checkExpiry(expiry)
+		}
+		conn = tlsConn{tc, nc}
+	}
+	opts := m.sessOpts
+	if opts.HandshakeTimeout = time.Until(deadline); opts.HandshakeTimeout <= 0 {
+		m.log.Warn("inbound handshake timed out", "remote", remote)
+		return
+	}
+	pc, err := peersession.NewConn(conn, opts)
 	if err != nil {
 		m.log.Error("session setup", "err", err)
 		return
 	}
-	hello, err := pc.ReadHello(m.ctx, m.known)
+	hello, err := pc.ReadHello(m.ctx, authorize)
 	if err != nil {
 		if m.ctx.Err() == nil {
 			m.log.Warn("inbound hello refused", "remote", remote, "err", err)
@@ -78,6 +112,7 @@ func (m *Manager) serveInbound(nc net.Conn, handshakeDone func()) {
 		return
 	}
 	defer m.release(sl, a)
+	a.expiry = expiry
 	if err := pc.AcceptHello(a.ctx); err != nil {
 		m.log.Info("inbound handshake failed", "source", sl.name, "remote", remote, "err", err)
 		return
@@ -141,7 +176,21 @@ func (m *Manager) dialOnce(sl *slot, address string) bool {
 		return false
 	}
 	defer func() { _ = nc.Close() }()
-	pc, err := peersession.NewConn(nc, m.sessOpts)
+	conn := nc
+	var expiry time.Time
+	if m.tls != nil {
+		tc, terr := m.clientHandshake(ctx, nc, sl.name)
+		if terr != nil {
+			if m.ctx.Err() == nil {
+				m.log.Warn("outbound TLS handshake failed", "source", sl.name, "address", address, "err", terr)
+				m.fault(sl, terr)
+			}
+			return false
+		}
+		conn = tlsConn{tc, nc}
+		expiry = m.tls.SessionExpiry(tc.ConnectionState())
+	}
+	pc, err := peersession.NewConn(conn, m.sessOpts)
 	if err != nil {
 		m.log.Error("session setup", "err", err)
 		return false
@@ -153,16 +202,79 @@ func (m *Manager) dialOnce(sl *slot, address string) bool {
 		}
 		return false
 	}
+	if m.tls != nil {
+		if eerr := checkExpiry(expiry); eerr != nil {
+			m.log.Warn("outbound session refused", "source", sl.name, "address", address, "err", eerr)
+			m.fault(sl, eerr)
+			return false
+		}
+	}
 	a, err := m.claim(sl, peersession.Outbound, pc)
 	if err != nil {
 		return false
 	}
 	defer m.release(sl, a)
+	a.expiry = expiry
 	m.run(sl, a, peersession.SessionUp{
 		Direction: peersession.Outbound, RemoteAddr: nc.RemoteAddr().String(), At: time.Now(),
 	})
 	return true
 }
+
+// ErrTLS wraps every failed TLS handshake and the end of a session whose
+// certificate validity ended.
+var ErrTLS = errors.New("sources: TLS")
+
+// serverHandshake completes the TLS handshake of an accepted connection
+// before deadline.
+func (m *Manager) serverHandshake(nc net.Conn, deadline time.Time) (*tls.Conn, error) {
+	ctx, cancel := context.WithDeadline(m.ctx, deadline)
+	defer cancel()
+	tc := tls.Server(nc, m.tls.ServerConfig())
+	if err := tc.HandshakeContext(ctx); err != nil {
+		return nil, fmt.Errorf("%w: handshake: %w", ErrTLS, err)
+	}
+	return tc, nil
+}
+
+// clientHandshake completes the TLS handshake of a connection dialed to
+// the named source; ctx bounds it.
+func (m *Manager) clientHandshake(ctx context.Context, nc net.Conn, source string) (*tls.Conn, error) {
+	cfg, err := m.tls.ClientConfig(source)
+	if err != nil {
+		return nil, err
+	}
+	tc := tls.Client(nc, cfg)
+	if err := tc.HandshakeContext(ctx); err != nil {
+		return nil, fmt.Errorf("%w: handshake: %w", ErrTLS, err)
+	}
+	return tc, nil
+}
+
+// checkExpiry refuses a session whose certificates' validity (expiry, from
+// peertls.Peers.SessionExpiry) has already ended: a peer may complete the
+// TLS handshake just before its certificate expires and send or answer
+// the hello after, and such a session must not claim the source's slot.
+// The session timer covers expiry after that point.
+func checkExpiry(expiry time.Time) error {
+	if !time.Now().Before(expiry) {
+		return fmt.Errorf("%w: a certificate's validity ended at %s, before the hello completed", ErrTLS,
+			expiry.UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
+// tlsConn is a session's TLS connection. Close closes the underlying
+// connection without sending a close_notify alert: crypto/tls would wait
+// up to 5 s to write it to a peer that is not reading, and the peers
+// protocol frames its own messages, so a truncated stream is detected
+// regardless.
+type tlsConn struct {
+	*tls.Conn
+	raw net.Conn
+}
+
+func (c tlsConn) Close() error { return c.raw.Close() }
 
 // jitter returns a duration uniformly distributed in [d/2, d], so that
 // sources and this daemon do not retry in lockstep.

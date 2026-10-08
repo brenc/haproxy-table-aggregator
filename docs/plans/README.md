@@ -15,7 +15,7 @@
 - [x] [10 — Publication and enforcement](10-publication-enforcement.md)
 - [x] [11 — Restart and reconnect recovery](11-recovery.md)
 - [ ] [12 — Reload continuity gate](12-reload-continuity.md)
-- [ ] [13 — Mutual TLS and peer authorization](13-peer-security.md)
+- [x] [13 — Mutual TLS and peer authorization](13-peer-security.md)
 - [ ] [14 — Resource bounds](14-resource-bounds.md)
 - [ ] [15 — Operational visibility](15-observability.md)
 - [ ] [16 — Failure qualification](16-failure-qualification.md)

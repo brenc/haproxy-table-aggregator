@@ -52,16 +52,17 @@ func dialFake(t *testing.T, addr string) *fakePeer {
 func connectFake(t *testing.T, addr, name string) *fakePeer {
 	t.Helper()
 	f := dialFake(t, addr)
-	f.hello(peerwire.ProtocolVersion, "agg", name)
+	f.hello(peerwire.ProtocolVersion, name)
 	if code := f.status(); code != peerwire.StatusSucceeded {
 		t.Fatalf("hello as %s: status %d", name, code)
 	}
 	return f
 }
 
-func (f *fakePeer) hello(v peerwire.Version, remote, name string) {
+// hello sends a hello of version v from name to the daemon "agg".
+func (f *fakePeer) hello(v peerwire.Version, name string) {
 	f.t.Helper()
-	b, err := peerwire.AppendHello(nil, peerwire.Hello{Version: v, RemotePeer: remote, LocalPeer: name, PID: 42, RelativePID: 1})
+	b, err := peerwire.AppendHello(nil, peerwire.Hello{Version: v, RemotePeer: "agg", LocalPeer: name, PID: 42, RelativePID: 1})
 	if err != nil {
 		f.t.Fatal(err)
 	}

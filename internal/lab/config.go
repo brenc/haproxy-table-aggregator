@@ -131,6 +131,11 @@ type configParams struct {
 	AggName   string
 	AggAddr   string
 	PeersBind string
+	// TLS, when non-nil, makes the aggregator peers section use mutual
+	// TLS with these files, checking the aggregator's certificate name
+	// against AggIdentity.
+	TLS         *NodeTLS
+	AggIdentity string
 	// With an aggregator: the output tables, declared before the input
 	// tables when OutputFirst (which changes HAProxy's table IDs), and
 	// the probe listener.
@@ -192,9 +197,19 @@ defaults
 
 # Peers section shared only with the aggregator.
 peers agg
+{{- if .TLS}}
+    # Mutual TLS: accepted connections must present a certificate from
+    # a CA in the ca-file (the aggregator's and this node's own, for the
+    # reload handover); outgoing ones check the peer's name too.
+    bind {{.PeersBind}} ssl crt {{.TLS.Cert}} ca-file {{.TLS.CAFile}} verify required ssl-min-ver TLSv1.3
+    default-server ssl crt {{.TLS.Cert}} ca-file {{.TLS.CAFile}} verify required ssl-min-ver TLSv1.3
+    server {{.Node}} verifyhost {{.TLS.Identity}}
+    server {{.AggName}} {{.AggAddr}} verifyhost {{.AggIdentity}}
+{{- else}}
     bind {{.PeersBind}}
     server {{.Node}}
     server {{.AggName}} {{.AggAddr}}
+{{- end}}
 {{- end}}
 
 {{- if .SideBind}}

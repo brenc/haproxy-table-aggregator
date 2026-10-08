@@ -38,6 +38,24 @@
 // back off exponentially with jitter, between the configured bounds,
 // after every attempt or session end.
 //
+// # Transport
+//
+// With config.Config.TLS, every session runs over mutual TLS (package
+// peertls): an inbound connection must complete a TLS handshake with a
+// certificate identifying exactly one configured source, and its hello
+// must name that source, before it can claim the source's slot, so a
+// refused connection never replaces or disturbs another session. An
+// outbound connection accepts only the dialed source's certificate. A
+// connection that fails either check is closed and recorded as the
+// source's last error (outbound) or logged (inbound); the source then
+// stays without a session, and so not ready, while every other source
+// continues. A connection whose certificates expired between the TLS
+// handshake and the end of the hello is refused before it claims the
+// slot, and a session ends (with ErrTLS) when this daemon's certificate
+// or one in the source's verified chain reaches the end of its
+// validity. Without TLS, sessions are plaintext and Start re-applies the
+// loopback gate.
+//
 // # Event queue
 //
 // Table events (definitions, updates, resync replies) wait at most the
@@ -75,12 +93,14 @@ import (
 	"math"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/brenc/haproxy-table-aggregator/internal/config"
 	"github.com/brenc/haproxy-table-aggregator/internal/output"
 	"github.com/brenc/haproxy-table-aggregator/internal/peermsg"
 	"github.com/brenc/haproxy-table-aggregator/internal/peersession"
+	"github.com/brenc/haproxy-table-aggregator/internal/peertls"
 )
 
 // Event is one event of one source's session.
@@ -98,6 +118,10 @@ type Event struct {
 // ErrQueueFull is the cause a session reports when the event queue stayed
 // full for the whole event timeout.
 var ErrQueueFull = errors.New("sources: event queue full")
+
+// ErrNotConfigured is why an inbound hello naming a peer that is not a
+// configured source is refused.
+var ErrNotConfigured = errors.New("sources: not a configured source")
 
 // ErrOutboundCurrent is why an inbound connection is refused: the source
 // already has a current outbound session (see the package documentation).
@@ -148,6 +172,10 @@ type Options struct {
 	OutputRefresh time.Duration
 }
 
+// certificateWarning is how long before its certificate expires the
+// daemon warns at startup.
+const certificateWarning = 7 * 24 * time.Hour
+
 // DefaultResyncRetry is how long a session waits after a "partial" resync
 // reply before asking again. HAProxy answers "partial" until its own
 // startup or reload resynchronization ends, which it bounds by a few
@@ -162,6 +190,7 @@ type Manager struct {
 	log      *slog.Logger
 	apply    func(Event) error
 	dial     func(ctx context.Context, address string) (net.Conn, error)
+	tls      *peertls.Peers // nil for plaintext
 	ln       net.Listener
 	events   chan Event
 	ctx      context.Context
@@ -195,20 +224,41 @@ type active struct {
 	done   chan struct{}
 	conn   *peersession.Conn
 	up     bool
+	// expiry, if set, ends the session when a certificate it was
+	// authenticated with expires.
+	expiry time.Time
 }
 
-// Start listens (when configured), starts dialing the sources that have
-// addresses, and returns. Close stops everything. It fails, wrapping
-// config.ErrInvalid, unless the configuration passes
-// config.Config.CheckPlaintextGate and a given Listener is on loopback.
+// Start loads the TLS credentials (with config.Config.TLS), listens (when
+// configured), starts dialing the sources that have addresses, and
+// returns. Close stops everything. It fails, wrapping config.ErrInvalid,
+// unless the configuration passes config.Config.CheckTransport and, in
+// plaintext mode, a given Listener is on loopback; and it fails when the
+// credentials cannot be loaded (see peertls.Load).
 func Start(ctx context.Context, opts Options) (*Manager, error) {
 	cfg := opts.Config
-	// Until mutual TLS exists every session is plaintext: refuse a
-	// Config that bypassed Validate and would reach off loopback.
-	if err := cfg.CheckPlaintextGate(); err != nil {
+	// Refuse a Config that bypassed Validate: plaintext must never
+	// reach off loopback, and TLS needs one identity per source.
+	if err := cfg.CheckTransport(); err != nil {
 		return nil, fmt.Errorf("sources: %w", err)
 	}
-	if opts.Listener != nil {
+	var peers *peertls.Peers
+	if t := cfg.TLS; t != nil {
+		srcs := make([]peertls.Source, 0, len(cfg.Sources))
+		dials := false
+		for _, s := range cfg.Sources {
+			srcs = append(srcs, peertls.Source{Name: s.Name, Identity: s.Identity})
+			dials = dials || s.Address != ""
+		}
+		var err error
+		peers, err = peertls.Load(peertls.Options{
+			CertFile: t.CertFile, KeyFile: t.KeyFile, CAFile: t.CAFile, Sources: srcs,
+			Server: cfg.Listen != "" || opts.Listener != nil, Client: dials,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("sources: %w", err)
+		}
+	} else if opts.Listener != nil {
 		if err := config.CheckLoopbackAddr(opts.Listener.Addr().String(), true); err != nil {
 			return nil, fmt.Errorf("sources: listener: %w: %w", config.ErrInvalid, err)
 		}
@@ -269,6 +319,7 @@ func Start(ctx context.Context, opts Options) (*Manager, error) {
 		},
 		log:     log,
 		dial:    opts.Dial,
+		tls:     peers,
 		ln:      opts.Listener,
 		events:  make(chan Event, cfg.EventQueue),
 		pending: make(chan struct{}, maxPendingInbound),
@@ -282,6 +333,15 @@ func Start(ctx context.Context, opts Options) (*Manager, error) {
 	}
 	for _, s := range cfg.Sources {
 		m.slots[s.Name] = &slot{name: s.Name, changed: make(chan struct{})}
+	}
+	if peers != nil {
+		left := time.Until(peers.NotAfter())
+		log.Info("peers sessions use mutual TLS", "certificate_expires", peers.NotAfter().UTC(), "sources", len(cfg.Sources))
+		if left < certificateWarning {
+			log.Warn("certificate expires soon; replace it and restart", "in", left.Round(time.Second))
+		}
+	} else {
+		log.Warn("peers sessions are plaintext (isolated loopback lab only)")
 	}
 	if m.ln == nil && cfg.Listen != "" {
 		var lc net.ListenConfig
@@ -443,9 +503,11 @@ func (m *Manager) Disconnect(source string) bool {
 	return true
 }
 
-func (m *Manager) known(name string) bool {
-	_, ok := m.slots[name]
-	return ok
+func (m *Manager) known(name string) error {
+	if _, ok := m.slots[name]; !ok {
+		return ErrNotConfigured
+	}
+	return nil
 }
 
 // claim makes a newly handshaken connection the source's current session,
@@ -532,6 +594,18 @@ func (m *Manager) notify(sl *slot) {
 
 // run emits SessionUp, runs the session, and emits SessionDown.
 func (m *Manager) run(sl *slot, a *active, up peersession.SessionUp) {
+	// Armed before SessionUp is queued, which may wait for room: the
+	// expiry also closes the connection, so a session blocked there
+	// cannot outlive its certificate either.
+	var expired atomic.Bool
+	if !a.expiry.IsZero() {
+		t := time.AfterFunc(time.Until(a.expiry), func() {
+			expired.Store(true)
+			a.cancel()
+			_ = a.conn.Close()
+		})
+		defer t.Stop()
+	}
 	m.mu.Lock()
 	a.up = true
 	m.mu.Unlock()
@@ -546,7 +620,11 @@ func (m *Manager) run(sl *slot, a *active, up peersession.SessionUp) {
 	})
 	// Close before queueing SessionDown, which may wait for room.
 	_ = a.conn.Close()
-	if errors.Is(err, context.Canceled) && m.ctx.Err() == nil {
+	switch {
+	case expired.Load() && m.ctx.Err() == nil:
+		err = fmt.Errorf("%w: session ended: a certificate's validity ended at %s", ErrTLS,
+			a.expiry.UTC().Format(time.RFC3339))
+	case errors.Is(err, context.Canceled) && m.ctx.Err() == nil:
 		err = fmt.Errorf("%w: replaced or disconnected", err)
 	}
 	m.log.Info("session down", "source", sl.name, "session", a.gen, "err", err)

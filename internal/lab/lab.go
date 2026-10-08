@@ -118,7 +118,7 @@ type Aggregator struct {
 	// Name is the aggregator's peer name.
 	Name string
 	// Addr is the address every node dials to reach the aggregator: a
-	// loopback ip:port, since lab peers sessions are plaintext.
+	// loopback ip:port, since the lab stays on loopback.
 	Addr string
 	// NodeAddrs overrides Addr per node name. A loopback address nothing
 	// listens on keeps a node from ever dialing the aggregator itself.
@@ -134,6 +134,34 @@ type Aggregator struct {
 	// output's rate while it is authoritative (see output package
 	// documentation). Either can answer 429. Zero enforces nothing.
 	Limit int
+	// TLS, when non-nil, makes every node's aggregator peers section
+	// use mutual TLS; without it the section is plaintext.
+	TLS *PeerTLS
+}
+
+// PeerTLS is the mutual TLS configuration of the nodes' aggregator peers
+// sections. The files are referenced, never copied, so a test can replace
+// one and restart or reload a node to pick it up.
+type PeerTLS struct {
+	// AggIdentity is the DNS name each node requires in the aggregator's
+	// certificate when it connects to the aggregator ("verifyhost").
+	AggIdentity string
+	// Nodes holds every node's files, by node name.
+	Nodes map[string]NodeTLS
+}
+
+// NodeTLS is one node's mutual TLS files and identity.
+type NodeTLS struct {
+	// Cert is the PEM file holding the node's certificate and private
+	// key (HAProxy's "crt").
+	Cert string
+	// CAFile is the PEM file of the CAs the node trusts (HAProxy's
+	// "ca-file"): the aggregator's, and its own, which its old process
+	// presents to the new one during a reload.
+	CAFile string
+	// Identity is the DNS name in the node's own certificate, checked
+	// when its old process connects to the new one.
+	Identity string
 }
 
 func (a *Aggregator) addr(node string) string {
@@ -312,8 +340,20 @@ func validateAggregator(agg *Aggregator, nodes []string) error {
 			return fmt.Errorf("lab: aggregator OutputFirst names %q, which is not a node", name)
 		}
 	}
+	if agg.TLS != nil {
+		plain := func(s string) bool { return s != "" && !strings.ContainsAny(s, " \t\r\n#\\'\"") }
+		if !plain(agg.TLS.AggIdentity) {
+			return fmt.Errorf("lab: TLS aggregator identity %q is not a plain word", agg.TLS.AggIdentity)
+		}
+		for _, name := range nodes {
+			nt, ok := agg.TLS.Nodes[name]
+			if !ok || !plain(nt.Cert) || !plain(nt.CAFile) || !plain(nt.Identity) {
+				return fmt.Errorf("lab: TLS files for node %s missing or not plain words: %+v", name, nt)
+			}
+		}
+	}
 	for _, name := range nodes {
-		// Lab peers sessions are plaintext, so they stay on loopback.
+		// The lab stays on loopback, plaintext or not.
 		ap, err := netip.ParseAddrPort(agg.addr(name))
 		if err != nil || !ap.Addr().IsLoopback() || ap.Addr().Zone() != "" || ap.Port() == 0 {
 			return fmt.Errorf("lab: aggregator address %q for node %s must be a loopback ip:port", agg.addr(name), name)
@@ -443,7 +483,8 @@ func (l *Lab) startNode(ctx context.Context, haproxy, name string, opts Options,
 		prod6 = ""
 	}
 	n.LabAddr, n.ProdAddr4, n.ProdAddr6, n.ProxyAddr = labAddr, prod4, prod6, proxyAddr
-	var aggName, aggAddr, peersBind, probeBind string
+	var aggName, aggAddr, peersBind, probeBind, aggIdentity string
+	var nodeTLS *NodeTLS
 	outputFirst, limit := false, 0
 	if agg != nil && reloadable {
 		n.PeersPath = filepath.Join(l.Dir, name+".peers")
@@ -460,6 +501,10 @@ func (l *Lab) startNode(ctx context.Context, haproxy, name string, opts Options,
 		aggName, aggAddr = agg.Name, agg.addr(name)
 		outputFirst = slices.Contains(agg.OutputFirst, name)
 		limit = agg.Limit
+		if agg.TLS != nil {
+			nt := agg.TLS.Nodes[name]
+			nodeTLS, aggIdentity = &nt, agg.TLS.AggIdentity
+		}
 	}
 
 	cfg, err := renderConfig(configParams{
@@ -482,6 +527,8 @@ func (l *Lab) startNode(ctx context.Context, haproxy, name string, opts Options,
 		AggName:      aggName,
 		AggAddr:      aggAddr,
 		PeersBind:    peersBind,
+		TLS:          nodeTLS,
+		AggIdentity:  aggIdentity,
 		OutputFirst:  outputFirst,
 		ProbeBind:    probeBind,
 		OutTable:     OutputTable,
