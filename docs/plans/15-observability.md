@@ -76,7 +76,8 @@ evidence to support the qualification phases and later monitoring integration.
   source and table names):
   - Source state (`snapshot.Cause`): `ready`, `schema`, `capacity`,
     `not_input`, `fault`, `no_session`, `unhealthy`, `resync_partial`,
-    `resync_pending`, `tables_missing`, `history_lost`.
+    `resync_pending`, `resync_settling` (added by the phase 11 U4
+    follow-up), `tables_missing`, `history_lost`.
   - Session end / failed attempt (`diag.EndReason`): `closed`,
     `peer_error`, `io` (source restart or reload), `idle` (partition or
     silence), `dial`, `tls` (including TLS alerts surfacing in the
@@ -148,7 +149,9 @@ Commands assume the diagnostics listener at `127.0.0.1:9180`, as in
    full resync; with stock HAProxy that is normally a few seconds. Watch
    `curl -s 127.0.0.1:9180/status | jq '.sources[] | {name, reason}'`
    move from `no_session` through `resync_pending` (or `resync_partial`
-   while HAProxy itself is still synchronizing) to `ready`, then
+   while HAProxy itself is still synchronizing), then `resync_settling`
+   for 500 ms after the finished reply (phase 11 U4 follow-up,
+   [11-recovery.md](11-recovery.md)), to `ready`, then
    `/readyz` returns 200 with `"reason":"leased"`.
 5. Healthy idle looks like: every source `reason` `ready`, `healthy`
    true, `last_rx_age_ms` under about 3000 (HAProxy heartbeats every

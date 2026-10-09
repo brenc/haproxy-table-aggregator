@@ -97,8 +97,9 @@ support.
 - Passing on both pinned reference builds in the recorded runs (conditional
   results, not a support claim): C1–C5 above, which includes reload
   continuity for a node whose only peers section is the aggregator's,
-  single-threaded and with nbthread 4. The nbthread 4 result is intermittent
-  (U4 below).
+  single-threaded and with nbthread 4. The nbthread 4 result was
+  intermittent before the U4 follow-up (U4 below), which the daemon now
+  tolerates.
 - Not supported on either release: reload continuity on a node with more
   than one peers section (U1). The aggregator's own section survives a reload
   when its tables are declared before every other peers-attached table, but
@@ -109,15 +110,18 @@ support.
   architectures, and any patched binary.
 - Upstream findings U2 and U3 (phase 12) stand as measured, pending owner
   acceptance as documented limitations.
-- Intermittent on both releases with nbthread > 1 (U4, found here; owner
-  decision pending): a resync teach can omit an entry another thread updates
-  while the teach runs. HAProxy then sends "finished" without it and delivers
-  the entry immediately afterwards as an ordinary update. The daemon reads
-  "finished" as a complete snapshot, reports the entry absent, and keeps the
-  source degraded (local fallback) for about two periods. Counts stay exact
-  and nothing is double counted, so the failure is safe but costs authority.
-  The C3 smoke (`TestLiveReloadThreads`) stays a hard check and fails when
-  this hits a reload; see the U4 record below for frequencies.
+- Tolerated by the daemon on both releases with nbthread > 1 (U4, found
+  here; fixed in the daemon by the phase 11 follow-up of 2026-10-09): a
+  resync teach can omit an entry another thread updates while the teach
+  runs. HAProxy then sends "finished" without it and delivers the entry
+  as an ordinary update right after the daemon confirms the reply. The
+  daemon now reconciles `snapshot.TeachSettle` (500 ms) after the reply,
+  so the pushed entry confirms the teach instead of being reported lost;
+  the cost is 500 ms more Syncing per resync. Residual: a push delayed
+  beyond the window would still be reported lost (safe, costs authority
+  for about two periods), and a key lost at the source and recreated at
+  or above its count within the window goes undetected. The C3 smoke
+  (`TestLiveReloadThreads`) stays a hard check; see the U4 record below.
 
 When the owner settles U1 (a deployment constraint, a documented unsupported
 mode, or a fixed upstream release), a release may be declared supported only
@@ -185,11 +189,18 @@ on 3.2.25 and 0 in 10 on 3.4.6. The smoke stays a hard check in `make
 compat`, so its intermittent failure shows in the matrix instead of being
 absorbed.
 
-Decision needed (owner/orchestrator, not taken here): whether the daemon
-should treat entries arriving right after "finished" as part of the teach
-(a contract change to phases 07 and 11's loss detection), or whether the
-compat suite should tolerate this class, or keep it as a documented
-intermittent failure that blocks support for nbthread > 1.
+Decision (orchestrator, 2026-10-09): the daemon treats entries the source
+pushes within a bounded window after "finished" as part of the teach,
+without weakening loss detection. Implemented in the phase 11 follow-up
+([11-recovery.md](11-recovery.md), "Follow-up (2026-10-09, U4)"):
+`snapshot.Store` defers the release of unconfirmed earlier-session entries
+to `snapshot.TeachSettle` (500 ms) after the finished reply is read, judges
+it as of that deadline, and keeps the source Syncing (`resync_settling`)
+until then. The reproduction now runs every teach through a snapshot store
+and fails on any lost history the store reports. Measured on the wire, the
+omitted entries arrived within 1.5 ms of the reply; the rerun results are in
+the phase 11 follow-up. The omission itself is upstream behavior and still
+happens; what remains is the residual stated in the summary above.
 
 ### Patched-binary guard
 

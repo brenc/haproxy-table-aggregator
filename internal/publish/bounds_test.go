@@ -55,7 +55,8 @@ func scaleHarness(tb testing.TB, n int) *harness {
 	h := &harness{t: tb, clock: c, snap: snap, out: out, pub: pub, ids: map[string]peermsg.UpdateID{}}
 	def := h.def()
 	for _, src := range []string{"a", "b"} {
-		now := c.Now()
+		// Each source finished its resync a settle window ago.
+		now := c.Now().Add(-snapshot.TeachSettle)
 		for _, ev := range []peersession.Event{
 			peersession.SessionUp{Direction: peersession.Inbound, At: now},
 			peersession.TableDefined{ID: 1, Definition: def, Received: now},
@@ -92,7 +93,7 @@ func BenchmarkFullPass(b *testing.B) {
 		b.Run(fmt.Sprint(n), func(b *testing.B) {
 			h := scaleHarness(b, n)
 			for b.Loop() {
-				h.apply("a", 1, peersession.SyncFinished{Received: h.clock.Now()})
+				h.apply("a", 1, peersession.SyncFinished{Received: h.clock.Now().Add(-snapshot.TeachSettle)})
 				h.pub.Pass()
 			}
 		})
@@ -207,7 +208,7 @@ func TestMemoryBounds(t *testing.T) {
 				return live
 			}
 			for si, src := range []string{"a", "b"} {
-				now := c.Now()
+				now := c.Now().Add(-snapshot.TeachSettle)
 				h.apply(src, 1, peersession.SessionUp{Direction: peersession.Inbound, At: now})
 				h.apply(src, 1, peersession.TableDefined{ID: 1, Definition: h.def(), Received: now})
 				for i := range n {
@@ -398,7 +399,8 @@ func TestSourceCapacityRevokes(t *testing.T) {
 		}})
 	}
 	h.apply("a", 2, peersession.SyncFinished{Received: now})
-	h.snap.Observe("b", 1, now)
+	h.clock.Advance(snapshot.TeachSettle)
+	h.snap.Observe("b", 1, h.clock.Now())
 	h.pub.Pass()
 	if st := h.pub.Stats(); !st.Leased {
 		t.Fatalf("after the complete resync: %+v", st)

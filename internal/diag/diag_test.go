@@ -202,9 +202,12 @@ func (r *rig) define(src string, def peermsg.Definition) error {
 	return r.send(src, peersession.TableDefined{ID: 1, Definition: def, Received: r.clock()})
 }
 
+// finish answers src's resync "finished" and lets the settle window
+// pass.
 func (r *rig) finish(src string) {
 	r.t.Helper()
 	r.must(src, peersession.SyncFinished{Received: r.clock()})
+	r.advance(snapshot.TeachSettle)
 }
 
 func key(i int) peermsg.Key {

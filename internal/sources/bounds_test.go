@@ -316,8 +316,10 @@ func TestReconnectCyclesBounded(t *testing.T) {
 		default:
 			f.control(peerwire.ControlResyncFinished)
 			f.expect(peerwire.ClassControl, peerwire.ControlResyncConfirm)
-			waitSource(t, store, "a", "finished", func(r snapshot.SourceReport) bool { return r.Synced })
-			if r, _ := store.Source("a"); r.Entries != 16 {
+			r := waitBeating(t, store, "a", "finished and settled", func(r snapshot.SourceReport) bool {
+				return r.Synced && r.SettleUntil.IsZero()
+			}, f)
+			if r.Entries != 16 {
 				t.Fatalf("cycle %d: %d entries after a finished snapshot of 16", i, r.Entries)
 			}
 			_ = f.conn.Close()

@@ -102,13 +102,14 @@ func (h *harness) def() peermsg.Definition {
 	}
 }
 
-// sync brings source src's session 1 to Ready.
+// sync brings source src's session 1 to Ready: its resync finished a
+// settle window ago.
 func (h *harness) sync(src string) {
 	h.t.Helper()
-	now := h.clock.Now()
-	h.apply(src, 1, peersession.SessionUp{Direction: peersession.Inbound, At: now})
-	h.apply(src, 1, peersession.TableDefined{ID: 1, Definition: h.def(), Received: now})
-	h.apply(src, 1, peersession.SyncFinished{Received: now})
+	then := h.clock.Now().Add(-snapshot.TeachSettle)
+	h.apply(src, 1, peersession.SessionUp{Direction: peersession.Inbound, At: then})
+	h.apply(src, 1, peersession.TableDefined{ID: 1, Definition: h.def(), Received: then})
+	h.apply(src, 1, peersession.SyncFinished{Received: then})
 }
 
 // counter delivers source src's counter for k: curr events in a period
@@ -212,6 +213,11 @@ func TestReadinessGatesPublication(t *testing.T) {
 	}})
 	h.apply("b", 2, peersession.SyncFinished{Received: h.clock.Now()})
 	h.pub.Pass()
+	if h.out.Lease().Valid {
+		t.Fatalf("lease %+v while b's teach settles", h.out.Lease())
+	}
+	h.clock.Advance(snapshot.TeachSettle)
+	h.pub.Pass()
 	if v, _ := h.published(k); v != 57 || !h.out.Lease().Valid {
 		t.Fatalf("published %d, lease %+v; want 57 leased", v, h.out.Lease())
 	}
@@ -242,6 +248,7 @@ func TestLostHistoryRevokes(t *testing.T) {
 	h.apply("b", 2, peersession.SessionUp{Direction: peersession.Inbound, At: now})
 	h.apply("b", 2, peersession.TableDefined{ID: 1, Definition: h.def(), Received: now})
 	h.apply("b", 2, peersession.SyncFinished{Received: now})
+	h.clock.Advance(snapshot.TeachSettle)
 	rep, _ := h.snap.Source("b")
 	if rep.State != snapshot.Degraded || rep.Loss.Absent != 1 {
 		t.Fatalf("b after an empty snapshot: %+v", rep)

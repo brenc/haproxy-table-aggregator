@@ -256,14 +256,21 @@ decision. Local reproduction does not authorize publishing an upstream report.
     read-locked lookups; when that lands after stage 1 has completed and
     before stage 2 reaches the old ID, HAProxy sends "finished" without
     the entry and pushes it as an ordinary update after the learner
-    confirms the resync. The daemon reads "finished" as a complete
-    snapshot, so it reports the entry absent (lost history) and keeps the
-    source degraded for about two periods; counts stay exact. In the run
-    that found it, the omitted key (the traffic key) is inferred, not
-    observed. Smallest reproduction and frequencies:
-    `TestLiveTeachUnderUpdates` (`internal/peersession`,
-    `HTA_TEACH_REPRO=1`) and the U4 record in
-    [phase 17](17-compatibility-ci.md#what-is-and-is-not-supported).
+    confirms the resync. Before the phase 11 follow-up of 2026-10-09 the
+    daemon read "finished" as a complete snapshot, so it reported the
+    entry absent (lost history) and kept the source degraded for about
+    two periods; counts stayed exact. In the run that found it, the
+    omitted key (the traffic key) is inferred, not observed. The daemon
+    now tolerates the omission: it reconciles `snapshot.TeachSettle`
+    (500 ms) after the finished reply, so the pushed entry confirms the
+    teach, and each resync (reload included) keeps the source Syncing
+    500 ms longer. Residual: a push later than the window is still
+    reported lost (safe, costs authority), and a key lost and recreated
+    at or above its count within the window goes undetected. Reproduction
+    and gate: `TestLiveTeachUnderUpdates` (`internal/peersession`,
+    `HTA_TEACH_REPRO=1`), the U4 record in
+    [phase 17](17-compatibility-ci.md#what-is-and-is-not-supported), and
+    [phase 11](11-recovery.md)'s follow-up.
 - Decisions or deviations:
   - Reloads use the stock master-worker path; `-sf` remains for the
     phase 06 tests, which now run in both styles.

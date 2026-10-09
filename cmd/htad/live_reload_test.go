@@ -996,9 +996,11 @@ func testReloadSidePeers(t *testing.T, sideLast, wantInputKept bool) {
 	reloaded := time.Now()
 	s.reload(reloaded, e.a.WorkerPID())
 	reloadNodes(t, e.a)
-	rep := e.waitSource("a", "a finished resync in the new session", 20*time.Second, func(r snapshot.SourceReport) bool {
-		return r.Session > before["a"] && r.Synced
-	})
+	// Reconciled: the new session's finished resync and its settle window.
+	rep := e.waitSource("a", "a reconciled resync in the new session", 20*time.Second,
+		func(r snapshot.SourceReport) bool {
+			return r.Session > before["a"] && r.Synced && r.SettleUntil.IsZero()
+		})
 	finished := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

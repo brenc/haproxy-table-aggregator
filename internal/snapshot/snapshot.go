@@ -76,7 +76,8 @@
 //     the events themselves and from Observe (heartbeats produce no
 //     events), so a quiet source that heartbeats stays healthy, and a
 //     backlog ages its last read like silence does.
-//   - Syncing, until the session's resync request is answered "finished";
+//   - Syncing, until the session's resync request is answered "finished"
+//     and TeachSettle has passed since the reply was read (see Recovery);
 //     a "partial" reply (the source is not itself synchronized) keeps it
 //     syncing while the session asks again.
 //   - Degraded, after a finished resync, while a configured input table
@@ -88,11 +89,12 @@
 //   - Ready otherwise.
 //
 // A finished resync commits completeness only after every event before it
-// in the session was applied, because Apply runs in wire order. So an
-// empty but synchronized, healthy source is Ready with no entries, while
-// a source that never connected is Disconnected. The roster is ready only
-// when every configured source is Ready; one source completing its sync
-// changes nothing for the others.
+// in the session was applied, because Apply runs in wire order, and only
+// once its settle window has passed. So an empty but synchronized,
+// healthy source is Ready with no entries, while a source that never
+// connected is Disconnected. The roster is ready only when every
+// configured source is Ready; one source completing its sync changes
+// nothing for the others.
 //
 // # Recovery
 //
@@ -107,15 +109,41 @@
 // Reconciliation: a finished resync means the source has taught every
 // entry it holds in each table it announced in the session (stock
 // HAProxy walks its whole update tree, where an entry stays until it is
-// freed), before or interleaved with live updates of the same session.
-// So when it arrives, every entry of those tables that an earlier session
-// delivered and the current one did not is released: it no longer exists
-// at the source. Entries of a table the session did not announce are kept
-// (the source is Degraded and nothing proves their absence). A table
-// announced only after the finished reply (stock HAProxy never does so)
-// is reconciled when announced, since nothing would reconcile it later. A
-// partial reply reconciles nothing. Once Ready, a source therefore holds only
-// entries of its current session. Replaced session state is bounded too:
+// freed), before or interleaved with live updates of the same session,
+// or pushes it right after the reply. The exception is HAProxy with
+// several threads: an entry another thread updates while the teach runs
+// can be moved past the teach's origin between the teacher's two
+// lookups and so be left out of both stages; HAProxy then sends
+// "finished" without it and pushes it as an ordinary update as soon as
+// this process confirms the reply, because the confirmation restarts
+// its pushes from that origin (U4 in docs/plans/17-compatibility-ci.md).
+// So the store reconciles TeachSettle after it read the finished reply
+// (the settle deadline), and the source stays Syncing until then. At the
+// deadline every entry of those tables that an earlier session delivered
+// and the current session did not update by then is released: it no
+// longer exists at the source. The release is judged as of the deadline
+// itself, whichever comes first of the first event of the session read
+// at or after it and the first read of the store at or after it, so its
+// outcome does not depend on which of them noticed the deadline. An
+// update the session read before the deadline but applied only after a
+// read of the store noticed it (the session applies each message
+// synchronously, so this needs the two to race at the deadline) counts
+// as late.
+//
+// The window changes only when the release happens, never what counts
+// as lost: updates read within it are ordinary updates, which confirm an
+// entry, replace its value, record a lower count as lost history, and
+// remove an entry whose lifetime has ended (an expired entry is never
+// brought back); an entry neither taught nor pushed within it is
+// released and recorded as lost history as before; one pushed after it
+// is a new entry of the current session, stored once. A partial reply,
+// and a session that ends before the deadline, release nothing, like an
+// interrupted teach. Entries of a table the session did not announce
+// are kept (the source is Degraded and nothing proves their absence). A
+// table announced only after the settle deadline (stock HAProxy never
+// does so) is reconciled when announced, since nothing would reconcile
+// it later. Once Ready, a source therefore holds only entries of its
+// current session. Replaced session state is bounded too:
 // one entry per source, table, and key, at most MaxSourceEntries per
 // source. A new key that finds the source at capacity first releases
 // every unconfirmed earlier-session entry of the source, in every table,
@@ -149,10 +177,16 @@
 // this process still holds are possible. Undetectable: anything lost
 // while this process held no entry for the key (after its own restart,
 // or once the entry expired here); a key recreated at the source at or
-// above its earlier count with a fresh rate counter; and a source that
-// restarts empty while no key was live. A 32-bit counter wrap between
-// sessions or within one, and an operator's runtime reset, are
-// indistinguishable from a loss and are reported as one.
+// above its earlier count with a fresh rate counter, which includes a
+// key that a later session's teach leaves out and that traffic recreates
+// at the source within TeachSettle of the finished reply; and a source
+// that restarts empty while no key was live. A 32-bit counter wrap
+// between sessions or within one, and an operator's runtime reset, are
+// indistinguishable from a loss and are reported as one. Conversely, an
+// entry a multithreaded source leaves out of its teach and pushes more
+// than TeachSettle after the reply (a source too loaded to push it
+// within the window) is reported lost although the source kept it: the
+// error degrades the source, never certifies an incomplete rate.
 //
 // Source eviction (phase 14): an entry evicted at the source during a
 // session (LRU eviction at a full table, or a runtime clear) is not
@@ -190,6 +224,23 @@ import (
 // delay, so an entry that is about to expire here may already be gone
 // there.
 const LossGrace = time.Second
+
+// TeachSettle is how long after reading a finished resync reply the store
+// waits for entries the teach left out before it releases the
+// earlier-session entries the session did not confirm (see Recovery in
+// the package documentation); the source stays Syncing until then, so
+// every resync delays readiness by this much.
+//
+// HAProxy pushes such an entry as soon as it reads this process's
+// confirmation, which the session sends before it reports the reply: one
+// round trip plus the source's scheduling. Against the pinned releases
+// on loopback, with the node saturated by requests, every one arrived
+// within 1.5 ms of the reply (TestLiveTeachUnderUpdates). The window allows
+// twice the README's 250 ms propagation target, so that only a push
+// delayed beyond what healthy propagation allows is treated as lost
+// history; it stays well below the idle timeout (config.MinIdleTimeout)
+// and the 2 s authority expiry.
+const TeachSettle = 500 * time.Millisecond
 
 // Errors returned by Apply and New. Apply's errors also wrap ErrRefused.
 var (
@@ -277,6 +328,9 @@ const (
 	CauseResyncPartial Cause = "resync_partial"
 	// CauseResyncPending: the resync request is unanswered.
 	CauseResyncPending Cause = "resync_pending"
+	// CauseResyncSettling: the resync was answered "finished" less than
+	// TeachSettle ago; its reconciliation is pending.
+	CauseResyncSettling Cause = "resync_settling"
 	// CauseTablesMissing: synchronized without announcing every input
 	// table.
 	CauseTablesMissing Cause = "tables_missing"
@@ -288,7 +342,7 @@ const (
 func Causes() []Cause {
 	return []Cause{
 		CauseReady, CauseSchema, CauseCapacity, CauseNotInput, CauseFault, CauseNoSession, CauseUnhealthy,
-		CauseResyncPartial, CauseResyncPending, CauseTablesMissing, CauseHistoryLost,
+		CauseResyncPartial, CauseResyncPending, CauseResyncSettling, CauseTablesMissing, CauseHistoryLost,
 	}
 }
 
@@ -431,6 +485,10 @@ type SourceReport struct {
 	Up bool
 	// Synced reports a finished resync in the current session.
 	Synced bool
+	// SettleUntil is when the reconciliation of that finished resync is
+	// due, while it is pending (the source is Syncing until then); zero
+	// otherwise.
+	SettleUntil time.Time
 	// PartialReplies counts "partial" resync replies in the session.
 	PartialReplies int
 	// Healthy reports whether the last message read is younger than

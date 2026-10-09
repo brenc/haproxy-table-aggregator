@@ -91,13 +91,21 @@ func (h *harness) down(src string, session uint64) {
 	h.must(src, session, peersession.SessionDown{Err: errors.New("closed"), At: h.clock.Now()})
 }
 
-// sync brings a source's new session to a finished resync with the input
-// table defined.
+// settled answers the session's resync "finished" and lets the settle
+// window pass.
+func (h *harness) settled(src string, session uint64) {
+	h.t.Helper()
+	h.finish(src, session, false)
+	h.clock.Advance(snapshot.TeachSettle)
+}
+
+// sync brings a source's new session to a settled finished resync with
+// the input table defined.
 func (h *harness) sync(src string, session uint64) {
 	h.t.Helper()
 	h.up(src, session)
 	h.define(src, session, inDef)
-	h.finish(src, session, false)
+	h.settled(src, session)
 }
 
 func key(t *testing.T, s string) peermsg.Key {
@@ -235,7 +243,7 @@ func TestOverlappingSnapshotAndLive(t *testing.T) {
 		t.Fatalf("earlier session's key during the teach: %+v %v", e, ok)
 	}
 	h.must("a", 2, h.timed(502, k2, 7, 28980))
-	h.finish("a", 2, false)
+	h.settled("a", 2)
 	h.wantCount("a", k, 6)
 	h.wantState("a", snapshot.Ready)
 
@@ -283,7 +291,7 @@ func TestOneSourceCannotReadyRoster(t *testing.T) {
 	if h.s.Roster().Ready {
 		t.Fatal("ready after a partial reply")
 	}
-	h.finish("b", 1, false)
+	h.settled("b", 1)
 	h.sync("c", 1)
 	if r := h.s.Roster(); !r.Ready {
 		t.Fatalf("not ready with every source synchronized: %+v", r.NotReady())
@@ -314,7 +322,7 @@ func TestEmptySyncedVersusMissing(t *testing.T) {
 	// A source that synchronized without announcing the table does not
 	// share it: it is degraded, not an empty contributor.
 	h.up("b", 1)
-	h.finish("b", 1, false)
+	h.settled("b", 1)
 	if r := h.wantState("b", snapshot.Degraded); !strings.Contains(r.Reason, inTable) {
 		t.Fatalf("reason %q", r.Reason)
 	}
@@ -452,7 +460,7 @@ func TestSchemaMismatch(t *testing.T) {
 			h.up("a", 2)
 			h.wantState("a", snapshot.Degraded)
 			h.define("a", 2, inDef)
-			h.finish("a", 2, false)
+			h.settled("a", 2)
 			if r := h.wantState("a", snapshot.Ready); r.Tables[0].Rejected != nil || r.Fault != nil {
 				t.Fatalf("%+v", r)
 			}
@@ -491,7 +499,7 @@ func TestSchemaMismatch(t *testing.T) {
 		h.sync("a", 1)
 		h.up("b", 1)
 		h.define("b", 1, long)
-		h.finish("b", 1, false)
+		h.settled("b", 1)
 		if r := h.s.Roster(); !r.Ready || r.Sources[1].Tables[0].Expiry != 60000 {
 			t.Fatalf("%+v", r)
 		}

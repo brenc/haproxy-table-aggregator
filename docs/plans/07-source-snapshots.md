@@ -135,7 +135,9 @@ qualification belong to phase 11, using this state model.
   `health_timeout`, from event times and `Observe` of
   `Stats.LastRx`, so heartbeats count and a backlog ages like silence) →
   Syncing until a "finished" resync reply (a "partial" reply keeps it
-  syncing; the session asks again) → Degraded if synchronized without
+  syncing; the session asks again), and since the phase 11 U4 follow-up
+  until `snapshot.TeachSettle` after it (`resync_settling`; see
+  [11-recovery.md](11-recovery.md)) → Degraded if synchronized without
   announcing a configured input table (HAProxy announces every shared
   table when it teaches, even empty) → Ready. A finished reply commits
   completeness only after every earlier event of the session was applied

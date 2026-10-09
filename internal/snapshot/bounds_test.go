@@ -79,7 +79,7 @@ func TestExpiryIndex(t *testing.T) {
 				}
 			}
 			model[src] = kept
-			h.finish(src, sessions[src], false)
+			h.settled(src, sessions[src])
 		}
 		var want time.Time
 		for _, m := range model {
@@ -227,7 +227,7 @@ func BenchmarkReteach(b *testing.B) {
 				for i := range n {
 					h.must("a", s, h.timed(peermsg.UpdateID(i+1), nthKey(uint64(i)), 1, expiry))
 				}
-				h.finish("a", s, false)
+				h.settled("a", s)
 				h.down("a", s)
 			}
 			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(n), "ns/entry")
@@ -274,7 +274,7 @@ func TestPartialAndAbortedTeachesBounded(t *testing.T) {
 	h.up("a", 3)
 	h.define("a", 3, inDef)
 	teach(3, 0, n/3)
-	h.finish("a", 3, false)
+	h.settled("a", 3)
 	r := h.wantState("a", snapshot.Degraded)
 	if idx, _ := h.s.IndexLen("a"); r.Entries != n/3 || idx != n/3 || r.Released != uint64(n+n/2-n/3) {
 		t.Fatalf("after the finished snapshot: %d entries (index %d), %d released", r.Entries, idx, r.Released)

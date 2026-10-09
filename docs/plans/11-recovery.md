@@ -76,12 +76,17 @@ as complete to get a green test. Graceful reload is qualified separately next.
     resync means the source taught every entry it holds in each table it
     announced (stock HAProxy walks its whole update tree, where an entry
     stays until freed; checked in `src/peers.c`/`src/stick_table.c` of
-    both releases and live). On it, every entry an earlier session
-    delivered and the current one did not confirm is released. A partial
-    reply or an interrupted teach releases nothing; an unannounced table
-    keeps its entries (the source is Degraded anyway). A Ready source
-    therefore holds only current-session entries: `HeldOver` is now only
-    seen on a source that is not Ready and is never counted.
+    both releases and live), except an entry a multithreaded source left
+    out and pushes right after the reply (U4, follow-up below). The
+    release therefore waits `snapshot.TeachSettle` (500 ms) after the
+    reply is read: then every entry an earlier session delivered and the
+    current one did not confirm by that deadline is released, judged as
+    of the deadline. The source stays Syncing (`resync_settling`) until
+    then. A partial reply, an interrupted teach, or a session ending
+    within the window releases nothing; an unannounced table keeps its
+    entries (the source is Degraded anyway). A Ready source therefore
+    holds only current-session entries: `HeldOver` is now only seen on a
+    source that is not Ready and is never counted.
   - Bounded retention: one entry per source, table, and key, at most
     `max_source_entries` per source. A new key at capacity first releases
     every unconfirmed earlier-session entry of the source (all tables)
@@ -104,13 +109,19 @@ as complete to get a green test. Graceful reload is qualified separately next.
     after the session came up. Lost history is never restored or
     estimated.
   - Detection limits (documented in package `snapshot`, tested in
-    `TestLossDetectionLimits`): the wire has no source epoch and a PID
-    change proves nothing, so only comparison with what this process still
-    holds is possible. Undetectable: anything lost while this process held
-    no entry for the key (after its own restart, or after local expiry);
-    a key recreated at or above its earlier count; a source restarting
-    empty with no live key. A 32-bit wrap between sessions or a runtime
-    reset is reported as a loss. An entry evicted at the source during a
+    `TestLossDetectionLimits`, `TestTeachSettleWindow`): the wire has no
+    source epoch and a PID change proves nothing, so only comparison with
+    what this process still holds is possible. Undetectable: anything
+    lost while this process held no entry for the key (after its own
+    restart, or after local expiry); a key recreated at or above its
+    earlier count, including one a later teach leaves out and traffic
+    recreates at the source within `TeachSettle` of the finished reply
+    (follow-up below); a source restarting empty with no live key. A
+    32-bit wrap between sessions or a runtime reset is reported as a
+    loss, and so is an entry a multithreaded source left out of its
+    teach and pushed more than `TeachSettle` after the reply (a false
+    loss: it degrades the source, never certifies an incomplete rate).
+    An entry evicted at the source during a
     session (LRU or runtime clear) is not reported by the wire. Without
     further traffic it stays counted here until its deadline (an
     overstatement, which only adds denials) and is reported lost at the
@@ -272,3 +283,103 @@ as complete to get a green test. Graceful reload is qualified separately next.
 - Remaining work / next action: none for this phase. Carried forward:
   same-session eviction/recreation understatement and the O(keys x
   entries) pass cost (phase 14). Next: phase 12.
+- Follow-up (2026-10-09, U4; orchestrator decision recorded in
+  [phase 17](17-compatibility-ci.md), ledger
+  `artifacts/orch/u4/ledger.md`):
+  - Problem: with nbthread > 1, stock HAProxy (3.4.6 and 3.2.25) can
+    send "finished" without an entry another thread re-keys during the
+    teach, then push it as an ordinary update right after the learner's
+    confirm (phase 17, U4). Reconciling at "finished" reported such an
+    entry as lost history and degraded the source for about two periods.
+  - New rule (package `snapshot`, "Reconciliation"; `store.go`
+    `settle`): the release of unconfirmed earlier-session entries runs
+    `snapshot.TeachSettle` = 500 ms after the finished reply was read
+    (the settle deadline), judged as of that deadline, before the first
+    event of the session read at or after it or the first store read at
+    or after it. An entry the session updates within the window is
+    confirmed; one it does not is released and recorded as lost history
+    exactly as before; one pushed later is a new current-session entry
+    (stored once). A lower count within the window is recorded as
+    `Loss.Recreated` like any decrease; an entry whose lifetime ends
+    within the window is removed, never resurrected. A partial reply or
+    a session ending inside the window releases nothing. A table
+    announced after the deadline is still reconciled when announced.
+  - Window value: a named constant, not configuration. HAProxy resets
+    `last_pushed` to `teaching_origin` when it reads the confirm and
+    pushes from there in the same applet pass (`src/peers.c` of both
+    releases), and the daemon confirms before it reports the reply, so
+    the push costs one round trip plus scheduling. Measured with the
+    node saturated: 0.25–1.44 ms after the finished read (21 omitted
+    entries over 4 runs, below). 500 ms is twice the README's 250 ms
+    propagation target, under `config.MinIdleTimeout` (4 s) and the 2 s
+    authority expiry.
+  - Readiness: the source stays Syncing (new cause `resync_settling`,
+    `SourceReport.SettleUntil`) until the deadline, so a Ready source
+    still holds only current-session entries and no aggregate is
+    certified while the release is pending. Cost: every resync (start,
+    reconnect, reload) delays readiness by 500 ms; the reload smoke's
+    longest authority gap per node went from 25–46 ms (0.89–0.94 s when
+    the new session first answered "partial"; phase 17 runs,
+    `artifacts/p17/b2/iso-3.2.25-*.log`) to 0.57–0.69 s (1.5–1.6 s).
+    The alternative, Ready at "finished"
+    with the release deferred, would count held-over entries that may
+    no longer exist and was rejected.
+  - Detection limits (updated above and in the package documentation):
+    newly undetectable is a key that a later teach leaves out and
+    traffic recreates at the source within the window at or above its
+    stored count (the existing "recreated at or above" class). Still
+    reported as a (false) loss: a push later than the window, from a
+    source too loaded to push within 500 ms.
+  - Tests: `TestTeachSettleWindow` (`snapshot`): pushed within the
+    window is confirmed; absent is released and reported at the
+    deadline by a read, before an event read at the deadline, and as of
+    the deadline when noticed 5 s later; a lower count within the window
+    is `Recreated` lost history; a session end within the window
+    releases nothing (the next settled teach does); an entry expiring
+    within the window is neither lost nor brought back. Mutations
+    caught: window 0 and never releasing (every subtest), releasing at
+    the noticing time instead of the deadline (one subtest and
+    `TestRandomTraces`). The oracle (`aggregatetest.Oracle.Settle`)
+    models the rule independently. Unit harnesses now let the window
+    pass after a finished reply; fake-peer tests heartbeat through it
+    (their 300 ms idle timeout is shorter than the window).
+  - Gate: `TestLiveTeachUnderUpdates` now applies every teach (50 per
+    setting, each a new session) to a `snapshot.Store` and fails on any
+    released entry, lost history, missing key, or a source not Ready
+    after the window; the wire omissions stay a logged statistic.
+  - Results (host builds 3.4.6 and 3.2.25, guard "host build"):
+    - `TestLiveTeachUnderUpdates` (`HTA_TEACH_REPRO=1`), two runs per
+      build of 50 teaches per setting (`artifacts/u4/teach-<v>-{2,3}.log`;
+      run 1 failed on the harness, fixtures expiring after 30 s, fixed by
+      refreshing them):
+
+      | Build  | Setting    | Teaches omitting a key | Entries pushed after "finished" | Losses reported by the store |
+      | ------ | ---------- | ---------------------- | ------------------------------- | ---------------------------- |
+      | 3.2.25 | nbthread 1 | 0 of 100               | 0                               | 0                            |
+      | 3.2.25 | nbthread 4 | 9 of 100               | 16 (0.25–0.57 ms)               | 0                            |
+      | 3.4.6  | nbthread 1 | 0 of 100               | 0                               | 0                            |
+      | 3.4.6  | nbthread 4 | 5 of 100               | 5 (0.38–1.44 ms)                | 0                            |
+
+      Every omitted entry was a hot key and arrived within the window;
+      none was missing 1 s after the reply. Under the old rule each of
+      those 14 teaches would have reported lost history.
+    - `TestLiveReloadThreads` on 3.2.25: 5 of 5 runs pass
+      (`artifacts/u4/threads-3.2.25-{1..5}.log`); longest authority gap
+      per reloaded node 0.57–0.69 s, 1.5–1.6 s in the runs whose new
+      session first answered "partial".
+    - Loss detection live: `TestLiveReloadSidePeers` (input section
+      lost by the stock handover) still reports 20 absent and 1 reset
+      entries and holds the source Degraded with no lease, on both
+      builds (`artifacts/u4/sidepeers-<v>.log`); its wait for the new
+      session now waits for the settled resync (test change only).
+    - `make lab-test` on both builds: pass, exit 0
+      (`artifacts/u4/lab-test-2.log`; the first run,
+      `artifacts/u4/lab-test-1.log`, failed only that side-peers wait on
+      3.4.6 and stopped before 3.2.25).
+  - Review fix batch 1 (ledger): F1 per-build rows of the table above
+    recounted from the logs; S1 a SessionUp also clears a pending
+    settle deadline (defensive: `sources.Manager` always sends the
+    earlier session's SessionDown first); S2 subtest "table announced
+    within the window waits for the deadline" (catches dropping the
+    guard on late definitions); S3 pointers to the settling step in
+    phases 07 and 15.

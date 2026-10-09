@@ -50,7 +50,7 @@ func newRateHarness(t *testing.T, p peermsg.Millis, offsets map[string]uint32, r
 	h := &rateHarness{
 		t: t, p: p, clock: c, start: c.Now(), s: s, roster: roster,
 		o: &aggregatetest.Oracle{
-			Health: healthTO, Tables: []string{inTable}, Capacity: 16, Grace: snapshot.LossGrace,
+			Health: healthTO, Tables: []string{inTable}, Capacity: 16, Grace: snapshot.LossGrace, Settle: snapshot.TeachSettle,
 			Periods: map[string]uint32{inTable: uint32(p)},
 		},
 		src: map[string]*ratetest.Source{}, offset: offsets,
@@ -82,11 +82,12 @@ func (h *rateHarness) must(src string, session uint64, body peersession.Event) {
 	}
 }
 
-// sync brings every source's session 1 to Ready with nothing taught.
+// sync brings every source's session 1 to Ready with nothing taught: it
+// finishes each one's resync a settle window before the start.
 func (h *rateHarness) sync() {
 	h.t.Helper()
 	for _, name := range h.roster {
-		now := h.clock.Now()
+		now := h.start.Add(-snapshot.TeachSettle)
 		h.must(name, 1, peersession.SessionUp{Direction: peersession.Inbound, At: now})
 		h.must(name, 1, peersession.TableDefined{ID: 1, Definition: h.def(), Received: now})
 		h.must(name, 1, peersession.SyncFinished{Received: now})
@@ -382,6 +383,11 @@ func TestRateCompleteness(t *testing.T) {
 			t.Fatalf("syncing source: %+v", c)
 		}
 		h.must("b", 2, peersession.SyncFinished{Received: now})
+		r = h.rate(k)
+		if c := contributionRate(t, r, "b"); c.State != snapshot.Syncing || c.Counted || !c.HeldOver || r.Complete {
+			t.Fatalf("settling source: %+v, rate %+v", c, r)
+		}
+		h.clock.Advance(snapshot.TeachSettle)
 		r = h.rate(k)
 		if c := contributionRate(t, r, "b"); c.State != snapshot.Degraded || c.Present || r.Complete {
 			t.Fatalf("lost entry: %+v, rate %+v", c, r)

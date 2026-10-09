@@ -34,6 +34,10 @@ type source struct {
 	partials int
 	lastRx   time.Time
 	upAt     time.Time // when the current session came up
+	// settleAt is when the reconciliation a finished resync reply
+	// started is due (the reply's read time plus TeachSettle); zero
+	// when none is pending.
+	settleAt time.Time
 	fault    error
 	tables   map[string]*table
 	entries  int
@@ -193,8 +197,11 @@ func (s *Store) Apply(ev sources.Event) error {
 		if ev.Session <= src.session {
 			return refuse(ErrSession, "source %s: session %d up after session %d", src.name, ev.Session, src.session)
 		}
+		// A driver other than sources.Manager may skip the earlier
+		// session's SessionDown: its pending reconciliation ends here
+		// unreleased, as SessionDown would end it.
 		src.session, src.up, src.synced, src.partials = ev.Session, true, false, 0
-		src.lastRx, src.upAt = up.At, up.At
+		src.lastRx, src.upAt, src.settleAt = up.At, up.At, time.Time{}
 		for _, t := range src.tables {
 			t.defined = false
 		}
@@ -205,6 +212,9 @@ func (s *Store) Apply(ev sources.Event) error {
 		return refuse(ErrSession, "source %s: %T of session %d, current session %d (up %v)",
 			src.name, ev.Body, ev.Session, src.session, src.up)
 	}
+	// An event read at or after the settle deadline shows that the
+	// window closed before it, whether or not a read settled it yet.
+	s.settle(src, readTime(ev.Body))
 	err := s.apply(src, ev.Body)
 	if err != nil {
 		src.refused++
@@ -216,7 +226,9 @@ func (s *Store) Apply(ev sources.Event) error {
 func (s *Store) apply(src *source, body peersession.Event) error {
 	switch b := body.(type) {
 	case peersession.SessionDown:
-		src.up, src.synced = false, false
+		// A session ending inside the settle window ends its teach
+		// unreconciled, like an interrupted one.
+		src.up, src.synced, src.settleAt = false, false, time.Time{}
 		return nil
 	case peersession.TableRejected:
 		// Accepted as a report, so that it is queued too; the session
@@ -239,10 +251,12 @@ func (s *Store) apply(src *source, body peersession.Event) error {
 			return refuse(ErrSchema, "source %s: %v", src.name, err)
 		}
 		t.def, t.defined, t.rejected = b.Definition, true, nil
-		if src.synced {
-			// Announced after the finished reply (stock HAProxy never
-			// does this): nothing will reconcile the table later, so its
-			// unconfirmed entries go now, as lost history if live.
+		if src.synced && src.settleAt.IsZero() {
+			// Announced after the finished reply and its settle window
+			// (stock HAProxy never does this): nothing will reconcile
+			// the table later, so its unconfirmed entries go now, as
+			// lost history if live. Within the window, the pending
+			// reconciliation covers it.
 			s.release(src, s.now(), t)
 		}
 		return nil
@@ -253,21 +267,19 @@ func (s *Store) apply(src *source, body peersession.Event) error {
 		src.touch(b.Received)
 		if b.Partial {
 			src.partials++
-			src.synced = false
+			src.synced, src.settleAt = false, time.Time{}
 			return nil
 		}
 		// Every refusal ends its session, so a fault recorded now
 		// belongs to an earlier session: this complete sync supersedes
 		// it.
 		src.synced, src.fault = true, nil
-		// The session has now taught every entry it holds of each table
-		// it announced: what an earlier session delivered and this one
-		// did not confirm no longer exists at the source.
-		for _, t := range src.tables {
-			if t.defined {
-				s.release(src, s.now(), t)
-			}
-		}
+		// The session has taught every entry it holds of each table it
+		// announced, except entries it pushes right after the reply
+		// (see Recovery in the package documentation): what an earlier
+		// session delivered and this one did not confirm by the end of
+		// the settle window no longer exists at the source.
+		src.settleAt = b.Received.Add(TeachSettle)
 		return nil
 	default:
 		return refuse(ErrSchema, "source %s: unknown event %T", src.name, body)
@@ -403,6 +415,51 @@ func entryFrom(u peermsg.Update, def peermsg.Definition) (Entry, error) {
 	return e, nil
 }
 
+// readTime is when the session read the message an event of a current
+// session reports.
+func readTime(body peersession.Event) time.Time {
+	switch b := body.(type) {
+	case peersession.SessionDown:
+		return b.At
+	case peersession.TableRejected:
+		return b.Received
+	case peersession.TableDefined:
+		return b.Received
+	case peersession.EntryUpdated:
+		return b.Update.Received
+	case peersession.SyncFinished:
+		return b.Received
+	default:
+		return time.Time{}
+	}
+}
+
+// settle runs src's pending reconciliation if it is due at at: it
+// releases, as of the settle deadline itself, every unconfirmed
+// earlier-session entry of each table the session announced, so that
+// the outcome does not depend on which operation noticed the deadline
+// first. Callers hold s.mu.
+func (s *Store) settle(src *source, at time.Time) {
+	if src.settleAt.IsZero() || at.Before(src.settleAt) {
+		return
+	}
+	due := src.settleAt
+	src.settleAt = time.Time{}
+	for _, t := range src.tables {
+		if t.defined {
+			s.release(src, due, t)
+		}
+	}
+}
+
+// settleAll runs every source's reconciliation due at now. Callers hold
+// s.mu.
+func (s *Store) settleAll(now time.Time) {
+	for _, src := range s.sources {
+		s.settle(src, now)
+	}
+}
+
 // release removes every entry of table t of src delivered by an earlier
 // session than its current one. An entry still unexpired beyond LossGrace
 // is recorded as lost history (noteLoss). Callers hold s.mu.
@@ -528,10 +585,13 @@ func (s *Store) Expire() int {
 	return n
 }
 
-// expireSource removes src's entries whose deadline has passed, earliest
-// first, at O(log n) each: entries that do not expire cost nothing.
-// Callers hold s.mu.
+// expireSource runs src's reconciliation if it is due, then removes its
+// entries whose deadline has passed, earliest first, at O(log n) each:
+// entries that do not expire cost nothing. Reconciling first lets it
+// judge each released entry's loss at the settle deadline, before expiry
+// at a later now could hide it. Callers hold s.mu.
 func (s *Store) expireSource(src *source, now time.Time) int {
+	s.settle(src, now)
 	n := 0
 	for len(src.expiry) > 0 && !src.expiry[0].Deadline.After(now) {
 		src.remove(src.expiry[0])
@@ -548,10 +608,11 @@ func (s *Store) expireSource(src *source, now time.Time) int {
 
 // NextDeadline returns the earliest entry deadline, if any entry is
 // stored, so that a caller can schedule Expire. It costs one comparison
-// per source.
+// per source, besides any reconciliation now due.
 func (s *Store) NextDeadline() (time.Time, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.settleAll(s.now())
 	var next time.Time
 	found := false
 	for _, src := range s.sources {
@@ -570,8 +631,10 @@ func (s *Store) Lookup(sourceName, tableName string, key peermsg.Key) (Entry, bo
 	if src == nil || src.tables[tableName] == nil {
 		return Entry{}, false
 	}
+	now := s.now()
+	s.settle(src, now)
 	st, ok := src.tables[tableName].entries[key]
-	if !ok || !st.Deadline.After(s.now()) {
+	if !ok || !st.Deadline.After(now) {
 		return Entry{}, false
 	}
 	return st.Entry, true
@@ -585,6 +648,7 @@ func (s *Store) Contributions(tableName string, key peermsg.Key) []Contribution 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
+	s.settleAll(now)
 	var out []Contribution
 	for _, name := range s.order {
 		t := s.sources[name].tables[tableName]
@@ -680,6 +744,7 @@ func (s *Store) Keys(tableName string) []peermsg.Key {
 		return nil
 	}
 	now := s.now()
+	s.settleAll(now)
 	seen := map[peermsg.Key]bool{}
 	var out []peermsg.Key
 	for _, name := range s.order {
@@ -731,7 +796,7 @@ func (s *Store) report(src *source, now time.Time) SourceReport {
 		Name: src.name, Session: src.session, Up: src.up, Synced: src.synced, PartialReplies: src.partials,
 		Fault: src.fault, Entries: src.entries,
 		Accepted: src.accepted, Refused: src.refused, Stale: src.stale, Expired: src.expired,
-		Decreases: src.decreases, Released: src.released, Loss: src.loss,
+		Decreases: src.decreases, Released: src.released, Loss: src.loss, SettleUntil: src.settleAt,
 	}
 	if src.up {
 		rep.LastRx, rep.UpAt = src.lastRx, src.upAt
@@ -762,6 +827,10 @@ func (s *Store) report(src *source, now time.Time) SourceReport {
 		rep.Reason = fmt.Sprintf("source answered %d resync request(s) partial; retrying", src.partials)
 	case !src.synced:
 		rep.State, rep.Cause, rep.Reason = Syncing, CauseResyncPending, "awaiting the resync reply"
+	case !src.settleAt.IsZero():
+		rep.State, rep.Cause = Syncing, CauseResyncSettling
+		rep.Reason = fmt.Sprintf("resync finished; awaiting entries the source pushes right after it for %v",
+			src.settleAt.Sub(now).Round(time.Millisecond))
 	case len(missing) > 0:
 		rep.State, rep.Cause, rep.Reason = Degraded, CauseTablesMissing, fmt.Sprintf("synchronized without announcing input tables %v", missing)
 	case now.Before(src.loss.RateUntil):

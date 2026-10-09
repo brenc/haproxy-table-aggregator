@@ -26,31 +26,35 @@ import (
 // Oracle is a trace model of the diagnostic total. It is safe for
 // concurrent use, so a live test can record from session goroutines.
 //
-// Its model: a source is ready when its current session is up, has
-// completed a finished (not partial) resync, has defined every configured
-// table, has no refused event since that resync, and last read a message
-// less than Health ago. Each source keeps its latest accepted value per
-// table and key (latest in trace order); an ordinary update lives for the
+// Its model: a source is ready when its current session is up, has completed
+// a finished (not partial) resync at least Settle ago, has defined every
+// configured table, has no refused event since that resync, and last read a
+// message less than Health ago. Each source keeps its latest accepted value
+// per table and key (latest in trace order); an ordinary update lives for the
 // table expiry from its reception, a timed one for its remaining lifetime
-// capped at that expiry, and a zero lifetime removes the value. The total
-// is the sum of the ready sources' unexpired values; it is complete when
-// every roster source is ready. A counted value is uncertain if an update
-// lowered it while its entry was live, if an earlier session than the
-// source's current one delivered it, or while the source's lost history
-// could still be missing from counts.
+// capped at that expiry, and a zero lifetime removes the value. The total is
+// the sum of the ready sources' unexpired values; it is complete when every
+// roster source is ready. A counted value is uncertain if an update lowered
+// it while its entry was live, if an earlier session than the source's
+// current one delivered it, or while the source's lost history could still be
+// missing from counts.
 //
-// Recovery (phase 11): a finished resync drops every value an earlier
-// session delivered in each table the current session defined. A new key
+// Recovery (phase 11): Settle after a finished resync's reception (the settle
+// deadline), every value an earlier session delivered in each table the
+// current session defined is dropped, as of that deadline. The drop happens
+// before the first event of the session read at or after the deadline (the
+// session's end included; an end, or a partial reply, before it cancels the
+// drop), or at the queried moment if that is at or after it. A new key
 // arriving while the source holds Capacity or more unexpired values first
 // drops every earlier-session value in every table. A dropped value that
-// would have outlived the drop by more than Grace, and a value replaced
-// by a lower count (from a later session, or within one: an eviction and
-// recreation at the source, a reset, or a wrap; phase 14), are lost
-// history: the source is not ready until each such value's reference
-// rate reading would have stayed 0 or the value would have expired,
-// whichever is first (for a loss spanning sessions, also not before two
-// periods after the current session came up), and its counted values are
-// uncertain until the latest such value's deadline.
+// would have outlived the drop by more than Grace, and a value replaced by a
+// lower count (from a later session, or within one: an eviction and
+// recreation at the source, a reset, or a wrap; phase 14), are lost history:
+// the source is not ready until each such value's reference rate reading
+// would have stayed 0 or the value would have expired, whichever is first
+// (for a loss spanning sessions, also not before two periods after the
+// current session came up), and its counted values are uncertain until the
+// latest such value's deadline.
 //
 // Refusals: a refused event of the current session faults the source
 // until a finished resync (a refused definition of a configured table
@@ -70,6 +74,8 @@ type Oracle struct {
 	Capacity int
 	// Grace is the store's loss grace (snapshot.LossGrace).
 	Grace time.Duration
+	// Settle is the store's settle window (snapshot.TeachSettle).
+	Settle time.Duration
 
 	mu    sync.Mutex
 	trace []record
@@ -134,6 +140,8 @@ type source struct {
 	// last accepted announced expiry, in any session.
 	upAt   time.Time
 	expiry map[string]peermsg.Millis
+	// settleAt is the pending settle deadline; zero if none.
+	settleAt time.Time
 }
 
 // RateExpectation is what the oracle expects of one key's aggregate
@@ -220,7 +228,9 @@ func (o *Oracle) visit(roster []string, table string, key peermsg.Key, now time.
 	}
 	for _, name := range roster {
 		s := srcs[name]
-		ready := s.up && s.synced && !s.fault && now.Sub(s.lastRx) < o.Health && !now.Before(s.rateUntil)
+		s.settle(o, now)
+		ready := s.up && s.synced && s.settleAt.IsZero() && !s.fault && now.Sub(s.lastRx) < o.Health &&
+			!now.Before(s.rateUntil)
 		for _, t := range o.Tables {
 			ready = ready && s.defined[t]
 		}
@@ -251,6 +261,9 @@ func (s *source) replay(r record, o *Oracle) {
 		}
 		return
 	}
+	if _, up := r.ev.Body.(peersession.SessionUp); current && !up {
+		s.settle(o, eventTime(r.ev.Body))
+	}
 	if r.refused {
 		s.refuse(r.ev.Body, current, o.Tables)
 		return
@@ -260,7 +273,7 @@ func (s *source) replay(r record, o *Oracle) {
 		s.session, s.up, s.synced, s.lastRx, s.upAt = r.ev.Session, true, false, b.At, b.At
 		s.defined = map[string]bool{}
 	case peersession.SessionDown:
-		s.up, s.synced = false, false
+		s.up, s.synced, s.settleAt = false, false, time.Time{}
 	case peersession.TableDefined:
 		s.seen(b.Received)
 		s.defined[b.Definition.Name] = true
@@ -268,8 +281,9 @@ func (s *source) replay(r record, o *Oracle) {
 			s.expiry = map[string]peermsg.Millis{}
 		}
 		s.expiry[b.Definition.Name] = b.Definition.Expiry
-		if s.synced {
-			// Announced after "finished": reconciled at once.
+		if s.synced && s.settleAt.IsZero() {
+			// Announced after "finished" and its settle deadline:
+			// reconciled at once.
 			s.drop(o, b.Received, func(t string) bool { return t == b.Definition.Name })
 		}
 	case peersession.TableRejected:
@@ -282,14 +296,44 @@ func (s *source) replay(r record, o *Oracle) {
 	case peersession.SyncFinished:
 		s.seen(b.Received)
 		s.synced = !b.Partial
+		s.settleAt = time.Time{}
 		if !b.Partial {
 			s.fault = false
-			s.drop(o, b.Received, func(t string) bool { return s.defined[t] })
+			s.settleAt = b.Received.Add(o.Settle)
 		}
 	case peersession.EntryUpdated:
 		s.seen(b.Update.Received)
 		s.update(o, r.ev.Session, b)
 	}
+}
+
+// eventTime is the reception time an event reports.
+func eventTime(body peersession.Event) time.Time {
+	switch b := body.(type) {
+	case peersession.SessionDown:
+		return b.At
+	case peersession.TableDefined:
+		return b.Received
+	case peersession.TableRejected:
+		return b.Received
+	case peersession.EntryUpdated:
+		return b.Update.Received
+	case peersession.SyncFinished:
+		return b.Received
+	default:
+		return time.Time{}
+	}
+}
+
+// settle drops the earlier-session values of every defined table, as of
+// the settle deadline, once at is at or after it.
+func (s *source) settle(o *Oracle, at time.Time) {
+	if s.settleAt.IsZero() || at.Before(s.settleAt) {
+		return
+	}
+	due := s.settleAt
+	s.settleAt = time.Time{}
+	s.drop(o, due, func(t string) bool { return s.defined[t] })
 }
 
 // refuse applies a refused event. A refusal faults only the current

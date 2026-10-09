@@ -25,7 +25,7 @@ import (
 // tables, periods, and entry capacity.
 func liveOracle(cfg config.Config) *aggregatetest.Oracle {
 	o := &aggregatetest.Oracle{
-		Health: cfg.HealthTimeout, Capacity: cfg.MaxSourceEntries, Grace: snapshot.LossGrace,
+		Health: cfg.HealthTimeout, Capacity: cfg.MaxSourceEntries, Grace: snapshot.LossGrace, Settle: snapshot.TeachSettle,
 		Periods: map[string]uint32{},
 	}
 	for _, t := range cfg.Tables {

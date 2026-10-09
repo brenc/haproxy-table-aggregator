@@ -63,7 +63,7 @@ func newHarness(t *testing.T, capacity int, srcs ...string) *harness {
 	return &harness{
 		t: t, clock: c, s: s, roster: srcs,
 		o: &aggregatetest.Oracle{
-			Health: healthTO, Tables: []string{inTable, inTable2}, Capacity: capacity, Grace: snapshot.LossGrace,
+			Health: healthTO, Tables: []string{inTable, inTable2}, Capacity: capacity, Grace: snapshot.LossGrace, Settle: snapshot.TeachSettle,
 			Periods: map[string]uint32{inTable: uint32(period), inTable2: uint32(period)},
 		},
 	}
@@ -99,18 +99,26 @@ func (h *harness) finish(src string, session uint64, partial bool) {
 	h.must(src, session, peersession.SyncFinished{Partial: partial, Received: h.clock.Now()})
 }
 
+// settled answers the session's resync "finished" and lets the settle
+// window pass.
+func (h *harness) settled(src string, session uint64) {
+	h.t.Helper()
+	h.finish(src, session, false)
+	h.clock.Advance(snapshot.TeachSettle)
+}
+
 func (h *harness) down(src string, session uint64) {
 	h.t.Helper()
 	h.must(src, session, peersession.SessionDown{Err: errors.New("closed"), At: h.clock.Now()})
 }
 
 // sync brings a source's session 1 to a finished resync with both input
-// tables defined and nothing taught.
+// tables defined and nothing taught, and lets it settle.
 func (h *harness) sync(src string) {
 	h.t.Helper()
 	h.up(src, 1)
 	h.defineAll(src, 1)
-	h.finish(src, 1, false)
+	h.settled(src, 1)
 }
 
 // observe records a message read now (a heartbeat) for the session.
@@ -235,7 +243,7 @@ func TestReplacementNotAdditive(t *testing.T) {
 	h.up("a", 2)
 	h.defineAll("a", 2)
 	h.teach("a", 2, k, 11, 29000)
-	h.finish("a", 2, false)
+	h.settled("a", 2)
 	h.want(k, 31, true)
 }
 
@@ -280,7 +288,7 @@ func TestRepeatedFullSnapshots(t *testing.T) {
 	}
 	h.teach("a", 1, k, 10, 25000)
 	h.teach("a", 1, k2, 4, 25000)
-	h.finish("a", 1, false)
+	h.settled("a", 1)
 	h.want(k, 30, true)
 	h.total(inTable, k2)
 	for session := uint64(2); session <= 4; session++ {
@@ -290,7 +298,8 @@ func TestRepeatedFullSnapshots(t *testing.T) {
 		h.defineAll("a", session)
 		h.teach("a", session, k, 10, 25000)
 		h.teach("a", session, k2, 4, 25000)
-		h.finish("a", session, false)
+		h.settled("a", session)
+		h.observe("b", 1)
 		if tot := h.want(k, 30, true); tot.Uncertain {
 			t.Fatalf("replayed snapshot reported uncertain: %+v", tot)
 		}
@@ -310,7 +319,7 @@ func TestIsolation(t *testing.T) {
 	h.up("b", 1)
 	h.must("b", 1, peersession.TableDefined{ID: 1, Definition: definition(inTable2), Received: h.clock.Now()})
 	h.must("b", 1, peersession.TableDefined{ID: 2, Definition: definition(inTable), Received: h.clock.Now()})
-	h.finish("b", 1, false)
+	h.settled("b", 1)
 
 	h.must("a", 1, h.upd(inTable, 1, k1, 1))
 	h.must("a", 1, h.upd(inTable2, 2, k1, 2))
@@ -453,7 +462,7 @@ func TestDecreaseAndBoundary(t *testing.T) {
 	h.up("a", 2)
 	h.defineAll("a", 2)
 	h.teach("a", 2, k, 2, 30000)
-	h.finish("a", 2, false)
+	h.settled("a", 2)
 	tot = h.want(k, 3, false)
 	c = contribution(t, tot, "a")
 	if c.Decreases != 2 || c.LastDecrease.From != 5 || c.LastDecrease.To != 2 || c.LastDecrease.FromSession != 1 ||
@@ -530,7 +539,7 @@ func TestCompleteness(t *testing.T) {
 	if c := contribution(t, tot, "c"); !c.Present || c.Counted || c.State != snapshot.Syncing {
 		t.Fatalf("syncing c: %+v", c)
 	}
-	h.finish("c", 2, false)
+	h.settled("c", 2)
 	h.want(k, 70, true)
 
 	// b degraded by a refused event (its capacity is 1): not counted.
@@ -552,7 +561,7 @@ func TestCompleteness(t *testing.T) {
 		t.Fatalf("held-over b: total %+v contribution %+v", tot, c)
 	}
 	h.teach("b", 2, k, 20, 29000)
-	h.finish("b", 2, false)
+	h.settled("b", 2)
 	tot = h.want(k, 70, true)
 	if c := contribution(t, tot, "b"); c.HeldOver || !c.Counted || tot.Uncertain {
 		t.Fatalf("re-taught b: total %+v contribution %+v", tot, c)

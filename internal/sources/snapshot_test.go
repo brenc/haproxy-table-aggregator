@@ -47,6 +47,30 @@ func waitSource(t *testing.T, store *snapshot.Store, src, what string, pred func
 	}
 }
 
+// waitBeating is waitSource that keeps the fake sessions fs alive with
+// heartbeats meanwhile: fakes send none on their own, and fastConfig's
+// idle timeout is shorter than the snapshot.TeachSettle window that a
+// finished reply waits out before the source is reconciled and Ready.
+func waitBeating(t *testing.T, store *snapshot.Store, src, what string, pred func(snapshot.SourceReport) bool,
+	fs ...*fakePeer,
+) snapshot.SourceReport {
+	t.Helper()
+	deadline := time.Now().Add(fakeTimeout)
+	for {
+		r, _ := store.Source(src)
+		if pred(r) {
+			return r
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("source %s: timed out waiting for %s; last %+v", src, what, r)
+		}
+		for _, f := range fs {
+			f.control(peerwire.ControlHeartbeat)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
 func inState(want snapshot.State) func(snapshot.SourceReport) bool {
 	return func(r snapshot.SourceReport) bool { return r.State == want }
 }
@@ -82,7 +106,7 @@ func TestSnapshotThroughManager(t *testing.T) {
 	a.expectAck(1)
 	a.control(peerwire.ControlResyncFinished)
 	a.expect(peerwire.ClassControl, peerwire.ControlResyncConfirm)
-	waitSource(t, store, "a", "a ready", inState(snapshot.Ready))
+	waitBeating(t, store, "a", "a ready", inState(snapshot.Ready), a)
 	if r := store.Roster(); r.Ready || r.Sources[1].State != snapshot.Disconnected {
 		t.Fatalf("roster ready, or b not disconnected, with b missing: %+v", r)
 	}
@@ -93,7 +117,7 @@ func TestSnapshotThroughManager(t *testing.T) {
 	b.define(1, inDef)
 	b.control(peerwire.ControlResyncFinished)
 	b.expect(peerwire.ClassControl, peerwire.ControlResyncConfirm)
-	if r := waitSource(t, store, "b", "b ready", inState(snapshot.Ready)); r.Entries != 0 {
+	if r := waitBeating(t, store, "b", "b ready", inState(snapshot.Ready), a, b); r.Entries != 0 {
 		t.Fatalf("empty source %+v", r)
 	}
 	if r := store.Roster(); !r.Ready {
@@ -174,7 +198,7 @@ func TestSnapshotOutputEchoNotAdmitted(t *testing.T) {
 	f.update(metaDef, 1, "::", 0)
 	f.define(1, inDef)
 	f.control(peerwire.ControlResyncFinished)
-	rep := waitSource(t, store, "a", "ready", inState(snapshot.Ready))
+	rep := waitBeating(t, store, "a", "ready", inState(snapshot.Ready), f)
 	if st := status(t, m, "a").Stats; st.EchoedUpdates != 2 {
 		t.Fatalf("echoed %d updates, want 2", st.EchoedUpdates)
 	}
@@ -215,7 +239,7 @@ func TestSnapshotPartialRetry(t *testing.T) {
 	f.expectAck(7)
 	f.control(peerwire.ControlResyncFinished)
 	f.expect(peerwire.ClassControl, peerwire.ControlResyncConfirm)
-	waitSource(t, store, "a", "ready", inState(snapshot.Ready))
+	waitBeating(t, store, "a", "ready", inState(snapshot.Ready), f)
 	if e, ok := store.Lookup("a", "t_in", mustKey(t, "2001:db8::")); !ok || e.Count != 4 {
 		t.Fatalf("entry %+v", e)
 	}

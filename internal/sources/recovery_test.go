@@ -48,7 +48,7 @@ func TestRecoveryThroughManager(t *testing.T) {
 
 	f := connectFake(t, addr, "a")
 	f.teachAll(map[string]uint32{"2001:db8::1": 3, "2001:db8::2": 4})
-	waitSource(t, store, "a", "ready", inState(snapshot.Ready))
+	waitBeating(t, store, "a", "ready", inState(snapshot.Ready), f)
 
 	// Lost acknowledgement: the source sends k1=5 and its connection
 	// dies before the ACK can reach it.
@@ -81,7 +81,7 @@ func TestRecoveryThroughManager(t *testing.T) {
 	dup := connectFake(t, addr, "a")
 	f.expectClose()
 	dup.teachAll(map[string]uint32{"2001:db8::1": 5})
-	r = waitSource(t, store, "a", "reconciled", func(r snapshot.SourceReport) bool { return r.Released == 1 })
+	r = waitBeating(t, store, "a", "reconciled", func(r snapshot.SourceReport) bool { return r.Released == 1 }, dup)
 	if _, ok := store.Lookup("a", "t_in", k2); ok || r.Loss.Absent != 1 || r.State != snapshot.Degraded {
 		t.Fatalf("after the duplicate's finished snapshot: %+v", r)
 	}

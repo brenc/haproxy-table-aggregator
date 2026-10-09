@@ -69,11 +69,12 @@ func TestRestartRecovers(t *testing.T) {
 	h.must("b", 1, h.timed(7, k1, 20, 25000))
 	h.must("b", 1, h.upd(1, k2, 1))
 	h.must("b", 1, h.timed(8, k3, 1, 5000))
-	h.finish("b", 1, false)
+	taught := h.clock.Now()
+	h.settled("b", 1)
 	if h.s.Roster().Ready {
 		t.Fatal("roster ready before a finished")
 	}
-	h.finish("a", 1, false)
+	h.settled("a", 1)
 	if !h.s.Roster().Ready {
 		t.Fatalf("roster not ready: %+v", h.s.Roster())
 	}
@@ -89,8 +90,8 @@ func TestRestartRecovers(t *testing.T) {
 	}
 	// Remaining lifetimes are kept: k2 on a lives 8.99 s, not a full
 	// table expiry from the replay.
-	if e, _ := h.s.Lookup("a", inTable, k2); e.Deadline != h.clock.Now().Add(8990*time.Millisecond) {
-		t.Fatalf("k2 deadline %v after the teach", e.Deadline.Sub(h.clock.Now()))
+	if e, _ := h.s.Lookup("a", inTable, k2); e.Deadline != taught.Add(8990*time.Millisecond) {
+		t.Fatalf("k2 deadline %v after the teach", e.Deadline.Sub(taught))
 	}
 	for _, src := range []string{"a", "b"} {
 		if r := h.state(src); r.Loss.Absent+r.Loss.Recreated != 0 || r.Released != 0 {
@@ -99,11 +100,11 @@ func TestRestartRecovers(t *testing.T) {
 	}
 }
 
-// TestReconcileOnFinished: a finished resync releases the entries an
-// earlier session delivered and the current one did not confirm; a
-// partial reply and an interrupted teach release nothing; an entry
-// confirmed by the teach keeps its new value; an unconfirmed entry
-// expiring within LossGrace is not lost history.
+// TestReconcileOnFinished: a finished resync releases, once its settle
+// window has passed, the entries an earlier session delivered and the
+// current one did not confirm; a partial reply and an interrupted teach
+// release nothing; an entry confirmed by the teach keeps its new value;
+// an unconfirmed entry expiring within LossGrace is not lost history.
 func TestReconcileOnFinished(t *testing.T) {
 	h := newHarness(t, 16, "a")
 	k1, k2, k3, k4 := key(t, "2001:db8::1"), key(t, "2001:db8::2"), key(t, "2001:db8::3"), key(t, "2001:db8::4")
@@ -130,6 +131,7 @@ func TestReconcileOnFinished(t *testing.T) {
 	// longer exist at the source. k2 is lost history with a rate; k3's
 	// rate was empty, so it delays nothing.
 	h.clock.Advance(time.Second)
+	up := h.clock.Now()
 	h.up("a", 3)
 	h.define("a", 3, inDef)
 	h.must("a", 3, h.timed(1, k1, 5, 26000))
@@ -140,6 +142,16 @@ func TestReconcileOnFinished(t *testing.T) {
 		}
 	}
 	h.finish("a", 3, false)
+	h.clock.Advance(snapshot.TeachSettle - time.Millisecond)
+	for _, k := range []peermsg.Key{k2, k3} {
+		if e, ok := h.s.Lookup("a", inTable, k); !ok || e.Session != 1 {
+			t.Fatalf("held-over %v inside the settle window: %+v %v", k, e, ok)
+		}
+	}
+	if r := h.wantState("a", snapshot.Syncing); r.Cause != snapshot.CauseResyncSettling || r.Released != 0 {
+		t.Fatalf("inside the settle window: %+v", r)
+	}
+	h.clock.Advance(time.Millisecond)
 	for _, k := range []peermsg.Key{k2, k3} {
 		if _, ok := h.s.Lookup("a", inTable, k); ok {
 			t.Fatalf("unconfirmed key %v still held", k)
@@ -152,14 +164,14 @@ func TestReconcileOnFinished(t *testing.T) {
 		t.Fatalf("after reconciliation: %+v", r)
 	}
 	// k2's last report (age 1234 ms, curr 6) reads 0 from e = 18334 ms
-	// (6*(20000-e) < 10000), 17.1 s after it was read, 14.1 s from now.
-	// But no session reported k2 between session 1's end and session 3's
-	// start (now), so the source may have counted events into it up to
-	// now: those weigh for two periods (20.001 s), and the entry lives up
-	// to the table expiry (30 s) after now.
-	wantRate := h.clock.Now().Add(2*time.Duration(period)*time.Millisecond + time.Millisecond)
-	if r.Loss.RateUntil != wantRate || r.Loss.CountUntil != h.clock.Now().Add(time.Duration(expiry)*time.Millisecond) {
-		t.Fatalf("loss %+v; want rate until %v", r.Loss, wantRate.Sub(h.clock.Now()))
+	// (6*(20000-e) < 10000), 17.1 s after it was read, 14.1 s after
+	// session 3's start. But no session reported k2 between session 1's
+	// end and that start, so the source may have counted events into it
+	// up to then: those weigh for two periods (20.001 s), and the entry
+	// lives up to the table expiry (30 s) after it.
+	wantRate := up.Add(2*time.Duration(period)*time.Millisecond + time.Millisecond)
+	if r.Loss.RateUntil != wantRate || r.Loss.CountUntil != up.Add(time.Duration(expiry)*time.Millisecond) {
+		t.Fatalf("loss %+v; want rate until %v", r.Loss, wantRate.Sub(up))
 	}
 	sess := map[string]uint64{"a": 3}
 	for h.clock.Now().Add(4 * time.Second).Before(wantRate) {
@@ -179,7 +191,7 @@ func TestReconcileOnFinished(t *testing.T) {
 	h.up("a", 4)
 	h.define("a", 4, inDef)
 	h.must("a", 4, h.timed(1, k4, 9, 1000))
-	h.finish("a", 4, false)
+	h.settled("a", 4)
 	r = h.wantState("a", snapshot.Ready)
 	if r.Released != 3 || r.Loss.Absent != 2 {
 		t.Fatalf("near-expiry release: %+v", r)
@@ -195,7 +207,7 @@ func TestUnannouncedTableKept(t *testing.T) {
 	h.must("a", 1, h.upd(1, k, 5))
 	h.down("a", 1)
 	h.up("a", 2)
-	h.finish("a", 2, false)
+	h.settled("a", 2)
 	if r := h.wantState("a", snapshot.Degraded); r.Released != 0 || r.Loss.Absent != 0 {
 		t.Fatalf("unannounced table reconciled: %+v", r)
 	}
@@ -230,7 +242,189 @@ func (h *harness) resyncA2(teach ...peersession.EntryUpdated) {
 	for _, u := range teach {
 		h.must("a", 2, u)
 	}
-	h.finish("a", 2, false)
+	h.settled("a", 2)
+}
+
+// TestTeachSettleWindow pins the reconciliation of a finished resync
+// against entries the source pushes right after it (U4 in
+// docs/plans/17-compatibility-ci.md): an earlier-session entry the teach
+// left out but the session updates within TeachSettle of the finished
+// reply is confirmed, not lost; one the session does not update by then
+// is released and reported lost as of the deadline, whichever operation
+// notices it; a table announced within the window waits for the
+// deadline too; a lower count within the window is still lost history; a
+// session ending within the window releases nothing; and an entry that
+// expires within the window is neither lost nor brought back.
+func TestTeachSettleWindow(t *testing.T) {
+	kHot, kGone, kFix := key(t, "2001:db8::1"), key(t, "2001:db8::2"), key(t, "2001:db8::3")
+	// start runs session 1 (kHot=5, kGone=6, kFix=7), then session 2,
+	// which teaches kFix alone and answers "finished". It returns the
+	// settle deadline.
+	start := func(t *testing.T) (*harness, time.Time) {
+		t.Helper()
+		h := newHarness(t, 16, "a")
+		h.sync("a", 1)
+		h.must("a", 1, h.upd(1, kHot, 5))
+		h.must("a", 1, h.upd(2, kGone, 6))
+		h.must("a", 1, h.upd(3, kFix, 7))
+		h.down("a", 1)
+		h.clock.Advance(time.Second)
+		h.up("a", 2)
+		h.define("a", 2, inDef)
+		h.must("a", 2, h.timed(1, kFix, 7, 28000))
+		h.finish("a", 2, false)
+		deadline := h.clock.Now().Add(snapshot.TeachSettle)
+		r := h.wantState("a", snapshot.Syncing)
+		if r.Cause != snapshot.CauseResyncSettling || !r.SettleUntil.Equal(deadline) || r.Entries != 3 ||
+			r.Released != 0 {
+			t.Fatalf("after the finished reply: %+v", r)
+		}
+		if h.s.Roster().Ready {
+			t.Fatal("roster ready inside the settle window")
+		}
+		return h, deadline
+	}
+	wantLost := func(t *testing.T, h *harness, r snapshot.SourceReport, deadline time.Time) {
+		t.Helper()
+		if r.State != snapshot.Degraded || r.Cause != snapshot.CauseHistoryLost || r.Released != 1 ||
+			r.Loss.Absent != 1 || r.Loss.Recreated != 0 || !r.Loss.At.Equal(deadline) {
+			t.Fatalf("kGone not reported lost at the deadline: %+v", r)
+		}
+		if _, ok := h.s.Lookup("a", inTable, kGone); ok {
+			t.Fatal("kGone still held after the settle window")
+		}
+		h.oneEach(kHot)
+		h.oneEach(kGone)
+	}
+
+	t.Run("pushed within the window is confirmed", func(t *testing.T) {
+		h, _ := start(t)
+		h.clock.Advance(snapshot.TeachSettle - time.Millisecond)
+		h.must("a", 2, h.upd(9, kHot, 8))
+		h.must("a", 2, h.upd(10, kGone, 6))
+		h.clock.Advance(time.Millisecond)
+		r := h.wantState("a", snapshot.Ready)
+		if r.Released != 0 || r.Loss.Absent+r.Loss.Recreated != 0 || r.Entries != 3 || !r.SettleUntil.IsZero() {
+			t.Fatalf("after the window: %+v", r)
+		}
+		for _, k := range []peermsg.Key{kHot, kGone, kFix} {
+			if e, ok := h.s.Lookup("a", inTable, k); !ok || e.Session != 2 {
+				t.Fatalf("%v not confirmed by session 2: %+v %v", k, e, ok)
+			}
+			h.oneEach(k)
+		}
+		h.wantCount("a", kHot, 8)
+	})
+	t.Run("absent is released at the deadline by a read", func(t *testing.T) {
+		h, deadline := start(t)
+		h.clock.Advance(snapshot.TeachSettle / 2)
+		h.must("a", 2, h.upd(9, kHot, 8))
+		h.clock.Advance(snapshot.TeachSettle/2 - time.Millisecond)
+		if r := h.wantState("a", snapshot.Syncing); r.Released != 0 {
+			t.Fatalf("released before the deadline: %+v", r)
+		}
+		h.clock.Advance(time.Millisecond)
+		wantLost(t, h, h.state("a"), deadline)
+		h.wantCount("a", kHot, 8)
+	})
+	t.Run("absent is released before an event read at the deadline", func(t *testing.T) {
+		h, deadline := start(t)
+		h.must("a", 2, h.upd(9, kHot, 8))
+		h.clock.Advance(snapshot.TeachSettle)
+		// kGone arrives too late to be part of the teach: it is a new
+		// entry of session 2, after the old one was reported lost.
+		h.must("a", 2, h.upd(10, kGone, 6))
+		if e, ok := h.s.Lookup("a", inTable, kGone); !ok || e.Session != 2 {
+			t.Fatalf("late kGone not stored: %+v %v", e, ok)
+		}
+		if r := h.state("a"); r.Released != 1 || r.Loss.Absent != 1 || !r.Loss.At.Equal(deadline) ||
+			r.Entries != 3 {
+			t.Fatalf("late push: %+v", r)
+		}
+		h.oneEach(kGone)
+	})
+	t.Run("absent is released as of the deadline when noticed later", func(t *testing.T) {
+		h, deadline := start(t)
+		h.must("a", 2, h.upd(9, kHot, 8))
+		h.clock.Advance(5 * time.Second)
+		h.s.Observe("a", 2, h.clock.Now())
+		wantLost(t, h, h.state("a"), deadline)
+	})
+	t.Run("table announced within the window waits for the deadline", func(t *testing.T) {
+		h, deadline := start(t)
+		h.clock.Advance(snapshot.TeachSettle / 2)
+		h.define("a", 2, inDef)
+		if r := h.wantState("a", snapshot.Syncing); r.Released != 0 || r.Entries != 3 {
+			t.Fatalf("released when announced within the window: %+v", r)
+		}
+		h.must("a", 2, h.upd(9, kHot, 8))
+		h.clock.Advance(snapshot.TeachSettle / 2)
+		wantLost(t, h, h.state("a"), deadline)
+		h.wantCount("a", kHot, 8)
+	})
+	t.Run("lower count within the window is lost history", func(t *testing.T) {
+		h, _ := start(t)
+		h.clock.Advance(snapshot.TeachSettle / 2)
+		h.must("a", 2, h.upd(9, kHot, 2))
+		h.must("a", 2, h.upd(10, kGone, 6))
+		h.clock.Advance(snapshot.TeachSettle / 2)
+		r := h.wantState("a", snapshot.Degraded)
+		if r.Cause != snapshot.CauseHistoryLost || r.Loss.Recreated != 1 || r.Loss.Absent != 0 ||
+			r.Released != 0 || r.Decreases != 1 {
+			t.Fatalf("decrease within the window: %+v", r)
+		}
+		h.wantCount("a", kHot, 2)
+		h.oneEach(kHot)
+	})
+	t.Run("session end within the window releases nothing", func(t *testing.T) {
+		h, _ := start(t)
+		h.clock.Advance(snapshot.TeachSettle - time.Millisecond)
+		h.down("a", 2)
+		h.clock.Advance(time.Second)
+		r := h.wantState("a", snapshot.Disconnected)
+		if r.Released != 0 || r.Loss.Absent != 0 || r.Entries != 3 {
+			t.Fatalf("after an end within the window: %+v", r)
+		}
+		// The next session's settled teach reconciles them.
+		h.resyncA3(h.timed(1, kFix, 7, 26000), h.timed(2, kHot, 5, 26000))
+		if r := h.wantState("a", snapshot.Degraded); r.Released != 1 || r.Loss.Absent != 1 {
+			t.Fatalf("after session 3 settled: %+v", r)
+		}
+	})
+	t.Run("expiring within the window is neither lost nor resurrected", func(t *testing.T) {
+		h := newHarness(t, 16, "a")
+		h.sync("a", 1)
+		h.must("a", 1, h.timed(1, kGone, 6, 1300))
+		h.down("a", 1)
+		h.clock.Advance(time.Second)
+		h.up("a", 2)
+		h.define("a", 2, inDef)
+		h.finish("a", 2, false)
+		// kGone's deadline (0.3 s from now) falls inside the window; a
+		// late timed record with no lifetime left removes it.
+		h.must("a", 2, h.timed(2, kHot, 5, 0))
+		h.clock.Advance(snapshot.TeachSettle)
+		r := h.wantState("a", snapshot.Ready)
+		if r.Released != 0 || r.Loss.Absent+r.Loss.Recreated != 0 || r.Entries != 0 {
+			t.Fatalf("after the window: %+v", r)
+		}
+		for _, k := range []peermsg.Key{kGone, kHot} {
+			if _, ok := h.s.Lookup("a", inTable, k); ok {
+				t.Fatalf("%v held after it expired", k)
+			}
+		}
+	})
+}
+
+// resyncA3 is resyncA2 for session 3.
+func (h *harness) resyncA3(teach ...peersession.EntryUpdated) {
+	h.t.Helper()
+	h.up("a", 3)
+	h.define("a", 3, inDef)
+	for _, u := range teach {
+		h.must("a", 3, u)
+	}
+	h.settled("a", 3)
 }
 
 // TestReplayNearExpiry: a replay never extends a lifetime or resurrects
@@ -261,13 +455,14 @@ func TestReplayNearExpiry(t *testing.T) {
 	h.define("a", 2, inDef)
 	h.must("a", 2, h.timed(1, k1, 3, 0))
 	h.must("a", 2, h.timed(2, k2, 5, 29950))
-	h.finish("a", 2, false)
+	taught := h.clock.Now()
+	h.settled("a", 2)
 	if _, ok := h.s.Lookup("a", inTable, k1); ok {
 		t.Fatal("expired key resurrected by a replay")
 	}
 	e, _ := h.s.Lookup("a", inTable, k2)
-	if want := h.clock.Now().Add(29950 * time.Millisecond); e.Deadline != want {
-		t.Fatalf("k2 deadline %v, want the remaining lifetime", e.Deadline.Sub(h.clock.Now()))
+	if want := taught.Add(29950 * time.Millisecond); e.Deadline != want {
+		t.Fatalf("k2 deadline %v, want the remaining lifetime", e.Deadline.Sub(taught))
 	}
 	// A timed record claiming more than the table expiry is capped.
 	h.must("a", 2, h.timed(3, k2, 5, expiry+5000))
@@ -305,7 +500,7 @@ func TestCapacityReconnect(t *testing.T) {
 			t.Fatalf("%d entries above capacity %d", r.Entries, capacity)
 		}
 	}
-	h.finish("a", 2, false)
+	h.settled("a", 2)
 	r := h.wantState("a", snapshot.Degraded) // lost history, not a fault
 	if r.Fault != nil || r.Entries != capacity || r.Released != capacity-1 || r.Loss.Absent != capacity-1 {
 		t.Fatalf("after the reconnect: %+v", r)
@@ -349,7 +544,7 @@ func TestRepeatedReconnects(t *testing.T) {
 			taught[k] = true
 			h.must("a", s, h.timed(peermsg.UpdateID(j+1), k, uint32(s), 20000))
 		}
-		h.finish("a", s, false)
+		h.settled("a", s)
 		r := h.state("a")
 		if r.Entries != len(taught) {
 			t.Fatalf("session %d: %d entries, want %d", s, r.Entries, len(taught))
@@ -483,9 +678,10 @@ func TestLossDetectionLimits(t *testing.T) {
 		h.sync("a", 1)
 		h.must("a", 1, h.idle(1, k, 5))
 		h.down("a", 1)
+		up := h.clock.Now()
 		h.resyncA2()
 		r := h.wantState("a", snapshot.Degraded)
-		want := h.clock.Now().Add(2*time.Duration(period)*time.Millisecond + time.Millisecond)
+		want := up.Add(2*time.Duration(period)*time.Millisecond + time.Millisecond)
 		if r.Loss.Absent != 1 || r.Loss.RateUntil != want {
 			t.Fatalf("%+v", r)
 		}
@@ -502,7 +698,7 @@ func TestLateDefinitionReconciled(t *testing.T) {
 	h.must("a", 1, h.upd(1, k, 5))
 	h.down("a", 1)
 	h.up("a", 2)
-	h.finish("a", 2, false)
+	h.settled("a", 2)
 	h.wantState("a", snapshot.Degraded) // the table is not announced
 	h.define("a", 2, inDef)
 	if e, ok := h.s.Lookup("a", inTable, k); ok {
