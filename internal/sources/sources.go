@@ -222,8 +222,9 @@ type Options struct {
 	// requests another resync (peersession.Options.ResyncRetry): zero
 	// means DefaultResyncRetry, negative never retries.
 	ResyncRetry time.Duration
-	// OutputRefresh overrides how often each session re-sends the whole
-	// output (peersession.Options.Refresh): zero keeps the default, a
+	// OutputRefresh overrides the interval within which each session
+	// re-sends the whole output (peersession.Options.Refresh), in slices
+	// spread over it: zero keeps the default, a
 	// third of the shortest aggregate table expire; negative disables
 	// it, which only tests should do.
 	OutputRefresh time.Duration

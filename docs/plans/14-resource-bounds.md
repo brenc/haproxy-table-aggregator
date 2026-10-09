@@ -356,5 +356,7 @@ the unresolved tradeoff rather than deleting the guardrail.
   periodic O(keys) work that remains (retirement scan every 10 s, a whole
   output re-send per session every refresh and per retirement batch;
   since 2026-10-09 a retirement batch of sent zeros re-sends nothing,
-  see [06](06-freshness-gate.md) Amendment);
+  and the refresh is sent in slices of at most 1024 entries spread over
+  the interval (twice per R) instead of at once, see
+  [06](06-freshness-gate.md) Amendments);
   worst-case queue memory is sessions × 64 MiB.

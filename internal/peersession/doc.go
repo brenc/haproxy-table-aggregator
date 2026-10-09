@@ -58,10 +58,11 @@
 //
 // Every entry the session writes carries its generation, so a marker
 // certifies only that session's values. Once every output table is
-// taught, the session re-sends the whole output every Options.Refresh,
-// then the lease again, so an entry another writer overwrote regains
-// authority within the interval and no published entry expires in the
-// source.
+// taught, the session re-sends every output entry at least once per
+// Options.Refresh, in bounded slices spread over the interval, each
+// followed by the lease again, so an entry another writer overwrote
+// regains authority within the interval and no published entry expires
+// in the source.
 //
 // The source's own copy of an output table (which HAProxy replays when it
 // teaches) must have exactly the definition this side announces; its

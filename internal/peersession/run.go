@@ -68,6 +68,7 @@ func (c *Conn) Run(ctx context.Context, sink Sink) (err error) {
 	}
 	if c.opts.Output != nil {
 		defer c.watchOutput(ctx)()
+		defer c.endRefreshPass()
 	}
 	for {
 		if perr := c.process(ctx, sink); perr != nil {

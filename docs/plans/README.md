@@ -20,7 +20,7 @@
 - [x] [15 — Operational visibility](15-observability.md)
 - [x] [16 — Failure qualification](16-failure-qualification.md)
 - [x] [17 — Upstream compatibility and CI](17-compatibility-ci.md)
-- [ ] [18 — Load qualification](18-load-qualification.md)
+- [x] [18 — Load qualification](18-load-qualification.md)
 - [ ] [19 — Staging shadow preparation](19-staging-shadow.md)
 
 This checklist is the at-a-glance progress tracker. Tick a phase's box in the

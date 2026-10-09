@@ -439,51 +439,138 @@ func TestStartRejectsMismatchedStore(t *testing.T) {
 	}
 }
 
-// TestOutputRefresh checks the periodic refresh: once every output table
-// is taught, the session re-sends every entry, unchanged ones included,
-// under its generation at the refresh interval, and writes the lease
-// again only after them; tables are switched with definitions as in a
-// teach.
+// TestOutputRefresh checks the periodic refresh on the wire: once every
+// output table is taught, the session re-sends every entry, unchanged
+// ones included, under its generation within each refresh interval R,
+// in slices spread over the interval rather than the whole output at
+// one instant. Each slice switches to the aggregate table with its
+// definition and is followed by the lease marker, never preceded by it;
+// no slice exceeds the slice bound (1024 entries).
 func TestOutputRefresh(t *testing.T) {
-	const refresh = 200 * time.Millisecond
+	const (
+		refresh = 800 * time.Millisecond
+		n       = 2500
+		slice   = 1024
+	)
 	store := newStore(t)
-	k1 := mustKey(t, "2001:db8:1::")
-	if err := store.Set("t_out", k1, output.AggregateValues(5)); err != nil {
-		t.Fatal(err)
-	}
-	m, _, addr := refreshingManager(t, store, refresh)
-	f := connectFake(t, addr, "a")
-	f.established()
-	in := peermsg.NewInbound(8)
-	isMeta := func(m daemonMsg) bool { u, ok := m.msg.(peermsg.UpdateMessage); return ok && u.Table == "t_meta" }
-	g := status(t, m, "a").Stats.Generation
-	upd := fmt.Sprintf("upd t_out %%d 2001:db8:1:: [2 5 %d 0]", g)
-	// Long enough to outlast the test without renewal.
-	if err := m.SetLease(time.Now().Add(output.MaxLeaseLength)); err != nil {
-		t.Fatal(err)
-	}
-	f.define(2, aggDef)
-	f.define(3, metaDef)
-	got := summarize(t, readDaemon(f, in, isMeta))
-	mark := func(id int) string { return fmt.Sprintf("mark t_meta %d %d", id, g) }
-	if want := []string{"def t_out/1", fmt.Sprintf(upd, 1), "def t_meta/2", mark(1)}; !slices.Equal(got, want) {
-		t.Fatalf("teach sent %q, want %q", got, want)
-	}
-	taught := time.Now()
-	for i := 2; i <= 3; i++ {
-		// (Within the fake configuration's 300 ms idle timeout.)
-		f.control(peerwire.ControlHeartbeat)
-		got = summarize(t, readDaemon(f, in, isMeta))
-		if want := []string{"def t_out/1", fmt.Sprintf(upd, i), "def t_meta/2", mark(i)}; !slices.Equal(got, want) {
-			t.Fatalf("refresh %d sent %q, want %q", i-1, got, want)
+	for i := range n {
+		if err := store.Set("t_out", refreshKey(t, i), output.AggregateValues(uint32(i+1))); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if took := time.Since(taught); took < 2*refresh-50*time.Millisecond || took > 2*refresh+time.Second {
-		t.Fatalf("two refreshes took %v, want about %v", took, 2*refresh)
+	cfg := fastConfig(config.Source{Name: "a"})
+	cfg.Outputs = outCfg
+	cfg.IdleTimeout = 30 * time.Second // the fake peer only reads
+	ln := listen(t)
+	m, _ := startManager(t, sources.Options{Config: cfg, Listener: ln, Output: store, OutputRefresh: refresh})
+	f := connectFake(t, ln.Addr().String(), "a")
+	f.established()
+	in := peermsg.NewInbound(8)
+	defer renewLease(t, store)()
+	g := status(t, m, "a").Stats.Generation
+	f.define(2, aggDef)
+	f.define(3, metaDef)
+
+	// Every message until 2.5 R after the teach, with when it arrived.
+	type msg struct {
+		at  time.Time
+		dm  daemonMsg
+		sum string // summarized on arrival, while a marker is live
+		agg bool   // an aggregate update, u
+		u   peermsg.UpdateMessage
 	}
-	if st := status(t, m, "a").Stats; st.Refreshes < 2 || st.Teaches != 2 {
+	var msgs []msg
+	var taught time.Time
+	for taught.IsZero() || time.Since(taught) < refresh*5/2 {
+		fr, err := f.nonHeartbeat(fakeTimeout)
+		if err != nil {
+			t.Fatalf("after %d messages: %v", len(msgs), err)
+		}
+		dm, err := in.Decode(fr, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, isUpd := dm.(peermsg.UpdateMessage)
+		agg := isUpd && u.Table == "t_out"
+		d := daemonMsg{fr, dm}
+		msgs = append(msgs, msg{time.Now(), d, summarize(t, []daemonMsg{d})[0], agg, u})
+		if taught.IsZero() && isUpd && u.Table == "t_meta" {
+			taught = time.Now() // the teach's marker
+		}
+	}
+	// Split the stream into runs of aggregate updates; check what
+	// surrounds each run and each key's sends.
+	last := map[peermsg.Key]time.Time{}
+	var maxGap time.Duration
+	var runs []time.Time // when each refresh slice (run after the teach) began
+	for i := 0; i < len(msgs); {
+		if !msgs[i].agg {
+			i++
+			continue
+		}
+		j := i
+		for j < len(msgs) && msgs[j].agg {
+			u := msgs[j].u
+			if gen := u.Update.Values[0].Array[output.SlotGeneration]; gen != g {
+				t.Fatalf("update under generation %d, want %d", gen, g)
+			}
+			if prev, ok := last[u.Update.Key]; ok && msgs[j].at.Sub(prev) > maxGap {
+				maxGap = msgs[j].at.Sub(prev)
+			}
+			last[u.Update.Key] = msgs[j].at
+			j++
+		}
+		if before := msgs[i-1].sum; before != "def t_out/1" {
+			t.Fatalf("run of updates preceded by %q", before)
+		}
+		if j+1 >= len(msgs) {
+			break // the stream was cut in the middle of the last slice
+		}
+		after := []string{msgs[j].sum, msgs[j+1].sum}
+		if after[0] != "def t_meta/2" || !strings.HasPrefix(after[1], "mark t_meta ") ||
+			!strings.HasSuffix(after[1], fmt.Sprintf(" %d", g)) {
+			t.Fatalf("run of updates followed by %q, want the marker", after)
+		}
+		if size := j - i; len(runs) > 0 || msgs[i].at.After(taught) {
+			if size > slice {
+				t.Fatalf("a refresh slice of %d updates, beyond %d", size, slice)
+			}
+			runs = append(runs, msgs[i].at)
+		} else if size != n {
+			t.Fatalf("teach sent %d of %d keys", size, n)
+		}
+		i = j
+	}
+	if len(last) != n {
+		t.Fatalf("%d of %d keys sent", len(last), n)
+	}
+	for k, at := range last {
+		if gap := msgs[len(msgs)-1].at.Sub(at); gap > refresh {
+			t.Fatalf("key %v last sent %v before the end, beyond R = %v", k, gap, refresh)
+		}
+	}
+	if maxGap > refresh {
+		t.Fatalf("a key went %v between sends, beyond R = %v", maxGap, refresh)
+	}
+	// Passes start every R/2; each spreads 3 slices over 3R/8, so slices
+	// arrive at least about R/8 · 1024/2500 apart, never together.
+	for i := 1; i < len(runs); i++ {
+		if gap := runs[i].Sub(runs[i-1]); gap < refresh/40 {
+			t.Fatalf("slices %d and %d only %v apart", i-1, i, gap)
+		}
+	}
+	st := status(t, m, "a").Stats
+	if st.Refreshes < 3 || st.RefreshSlices < 9 || st.Teaches != 2 {
 		t.Fatalf("stats %+v", st)
 	}
+	t.Logf("%d slices over %v, max gap %v (R %v); %d passes", len(runs), msgs[len(msgs)-1].at.Sub(taught), maxGap,
+		refresh, st.Refreshes)
+}
+
+// refreshKey returns the IPv6 key 2001:db8::i.
+func refreshKey(t *testing.T, i int) peermsg.Key {
+	t.Helper()
+	return mustKey(t, fmt.Sprintf("2001:db8::%x", i))
 }
 
 // retireFixture is a session taught k1 and k2 at rate 5 under generation

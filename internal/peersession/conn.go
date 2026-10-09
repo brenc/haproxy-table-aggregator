@@ -51,13 +51,15 @@ type Options struct {
 	// a new random generation, and re-sends the whole output under it,
 	// whenever Store.Retire removes keys.
 	Generation uint32
-	// Refresh is how often a session whose output tables are all taught
-	// re-sends every output entry under its generation (definitions and
-	// values, then the lease again), so that an entry another writer
+	// Refresh is the interval R within which a session whose output
+	// tables are all taught re-sends every output entry under its
+	// generation, then the lease again, so that an entry another writer
 	// overwrote in HAProxy (an old process's teach on a soft reload)
 	// regains aggregate authority within Refresh, and an unchanged entry
-	// never expires in HAProxy while published. Zero means a third of the
-	// shortest aggregate table expiry; negative disables it (tests).
+	// never expires in HAProxy while published. The re-send is spread
+	// over the interval in bounded slices, each followed by the lease
+	// (see refresh). Zero means a third of the shortest aggregate table
+	// expiry; negative disables it (tests).
 	Refresh time.Duration
 	// Heartbeat is the longest this side stays silent once established.
 	Heartbeat time.Duration
@@ -189,9 +191,11 @@ type Stats struct {
 	// when the source first announces it, and one (of every announced
 	// table) per resync request from the source.
 	Teaches uint64
-	// Refreshes counts periodic re-sends of the whole output (see
-	// Options.Refresh); their updates count as TaughtUpdates.
-	Refreshes uint64
+	// Refreshes counts completed periodic refresh passes, each of which
+	// re-sent the whole output in slices, and RefreshSlices the slices
+	// sent (see Options.Refresh); their updates count as TaughtUpdates.
+	Refreshes     uint64
+	RefreshSlices uint64
 	// OutputUpdates counts aggregate entry updates sent; TaughtUpdates
 	// counts those sent by teaches, the rest were live changes. Lease
 	// markers are counted in Markers only.
@@ -324,10 +328,13 @@ type Conn struct {
 	// a teach.
 	leaseSent uint64
 	markerDue bool
-	// refreshAt is when the next periodic refresh is due; zero until
-	// every output table is taught.
-	refreshAt time.Time
-	refreshes atomic.Uint64
+	// refreshAt is when the next refresh slice (or pass) is due; zero
+	// until every output table is taught. pass is the refresh pass in
+	// progress (see refresh).
+	refreshAt     time.Time
+	pass          refreshPass
+	refreshes     atomic.Uint64
+	refreshSlices atomic.Uint64
 
 	// wq is the established session's send queue (nil during the
 	// handshake, whose writes are synchronous). outBlocked asks its
@@ -508,6 +515,7 @@ func (c *Conn) Stats() Stats {
 		Generation:      c.genA.Load(),
 		Rotations:       c.rotations.Load(),
 		Refreshes:       c.refreshes.Load(),
+		RefreshSlices:   c.refreshSlices.Load(),
 		OutDeferred:     c.deferred.Load(),
 	}
 	if q := c.wqA.Load(); q != nil {

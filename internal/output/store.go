@@ -129,6 +129,8 @@ type Store struct {
 	// not a scan of the store.
 	head, tail *stored
 	changed    chan struct{}
+	// cursors are the open Cursors, which unlink keeps valid.
+	cursors []*Cursor
 }
 
 type stored struct {
@@ -139,8 +141,14 @@ type stored struct {
 	prev, next *stored
 }
 
-// unlink removes e from the change list. Callers hold s.mu.
+// unlink removes e from the change list, first moving any cursor that
+// stands on e to the entry after it. Callers hold s.mu.
 func (s *Store) unlink(e *stored) {
+	for _, c := range s.cursors {
+		if c.at == e {
+			c.at = e.next
+		}
+	}
 	if e.prev != nil {
 		e.prev.next = e.next
 	} else {
@@ -532,6 +540,68 @@ func (s *Store) Changes(seq uint64) ([]Entry, uint64, Retirements) {
 		out[i] = c.Entry
 	}
 	return out, cur, retired
+}
+
+// Cursor walks the entries a Store held when the cursor was opened, in
+// the order of their last change (oldest first), a bounded slice at a
+// time, without copying the store; package peersession uses one per
+// periodic refresh pass. It returns each entry at most once, with the
+// values current when Next reads it, and only while the entry's last
+// change is at most the sequence the cursor was opened with: an entry
+// changed after that (Set moves it to the end of the change order) or
+// retired is skipped, and an entry added later is never returned. So
+// every entry is either returned by the walk or changed or removed
+// before the walk reached it. Each Next costs the entries it returns.
+//
+// A Cursor is not safe for concurrent use; Close it when done, since
+// every open cursor adds a pointer comparison to each change of the
+// store.
+type Cursor struct {
+	s     *Store
+	at    *stored // next entry to consider; nil at the end (under s.mu)
+	upTo  uint64
+	total int
+}
+
+// Cursor opens a Cursor over the entries whose last change is at most
+// sequence upTo (normally a sequence the caller has already read every
+// change up to, so the walk re-sends only values it has sent before).
+func (s *Store) Cursor(upTo uint64) *Cursor {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c := &Cursor{s: s, at: s.head, upTo: upTo, total: s.keys}
+	s.cursors = append(s.cursors, c)
+	return c
+}
+
+// Total returns how many entries the store held when c was opened, an
+// upper bound on how many the walk returns.
+func (c *Cursor) Total() int { return c.total }
+
+// Next appends to buf up to limit further entries of the walk, in change
+// order, and reports whether any remain. An entry changed by the time
+// Next reaches it is not returned (see Cursor).
+func (c *Cursor) Next(buf []Entry, limit int) ([]Entry, bool) {
+	s := c.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for n := 0; n < limit && c.at != nil && c.at.seq <= c.upTo; n++ {
+		e := c.at
+		buf = append(buf, Entry{Table: s.defs[e.table].Name, Key: e.key, Values: e.values, Seq: e.seq})
+		c.at = e.next
+	}
+	return buf, c.at != nil && c.at.seq <= c.upTo
+}
+
+// Close releases c; it returns nothing more. Closing twice is harmless.
+func (c *Cursor) Close() {
+	s := c.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c.at, c.upTo = nil, 0
+	if i := slices.Index(s.cursors, c); i >= 0 {
+		s.cursors = slices.Delete(s.cursors, i, i+1)
+	}
 }
 
 // Len returns the number of entries the aggregate tables hold.

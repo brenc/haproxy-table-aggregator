@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"net/netip"
 	"slices"
 	"sync/atomic"
@@ -473,4 +474,204 @@ func TestRetirementsDecertify(t *testing.T) {
 	if r.Decertifies(r, cur) {
 		t.Fatal("unchanged retirements decertify")
 	}
+}
+
+func keyN(t *testing.T, i int) peermsg.Key {
+	t.Helper()
+	var b [16]byte
+	b[0], b[1], b[14], b[15] = 0x20, 0x01, byte(i>>8), byte(i)
+	k, err := peermsg.KeyFromAddr(netip.AddrFrom16(b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func cursorKeys(es []output.Entry) []peermsg.Key {
+	out := make([]peermsg.Key, len(es))
+	for i, e := range es {
+		out[i] = e.Key
+	}
+	return out
+}
+
+// TestCursor checks the refresh cursor: it walks the entries up to its
+// sequence in change order, a bounded slice at a time, with the values
+// current when it reads them; it skips an entry changed or retired
+// before it reaches it, whether or not the cursor stands on it, never
+// returns one added later, and is unaffected by changes to entries it
+// has passed.
+func TestCursor(t *testing.T) {
+	s := newStore(t, output.StoreOptions{})
+	k := make([]peermsg.Key, 8)
+	for i := range k {
+		k[i] = keyN(t, i)
+		if err := s.Set("out", k[i], stamped(uint32(i+1))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, upTo := s.Since(0)
+	c := s.Cursor(upTo)
+	defer c.Close()
+	if c.Total() != 8 {
+		t.Fatalf("total %d", c.Total())
+	}
+	got, more := c.Next(nil, 2)
+	if !more || !slices.Equal(cursorKeys(got), k[:2]) || got[0].Values != stamped(1) || got[0].Table != "out" {
+		t.Fatalf("first slice %+v, more %v", got, more)
+	}
+	// Changes to entries already passed do not affect the walk.
+	if err := s.Set("out", k[0], stamped(100)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RetireBatch(map[string][]peermsg.Key{"out": {k[1]}}); err != nil {
+		t.Fatal(err)
+	}
+	// k[2] is where the cursor stands: retiring it moves the cursor on.
+	// k[3] is changed (it moves past upTo) and k[5] retired before the
+	// walk reaches them; a new key is added after upTo.
+	if err := s.RetireBatch(map[string][]peermsg.Key{"out": {k[2], k[5]}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set("out", k[3], stamped(300)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set("out", keyN(t, 100), stamped(7)); err != nil {
+		t.Fatal(err)
+	}
+	// k[4] is unchanged in value but read afresh.
+	got, more = c.Next(got[:0], 2)
+	if !more || !slices.Equal(cursorKeys(got), []peermsg.Key{k[4], k[6]}) || got[0].Values != stamped(5) {
+		t.Fatalf("second slice %+v, more %v", got, more)
+	}
+	// The last entry in range ends the walk exactly at the limit.
+	got, more = c.Next(got[:0], 1)
+	if more || !slices.Equal(cursorKeys(got), []peermsg.Key{k[7]}) {
+		t.Fatalf("third slice %+v, more %v", got, more)
+	}
+	if got, more = c.Next(got[:0], 10); more || len(got) != 0 {
+		t.Fatalf("after the end %+v, more %v", got, more)
+	}
+	c.Close()
+	c.Close()
+	// A closed cursor returns nothing, and changes keep working.
+	if got, more = c.Next(nil, 10); more || len(got) != 0 {
+		t.Fatalf("closed cursor %+v, more %v", got, more)
+	}
+	if err := s.Set("out", k[4], stamped(9)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestCursorCoverage checks the property the refresh relies on under
+// random interleavings of changes, retirements, additions, and slices:
+// every entry present when the cursor opened is either returned exactly
+// once, with its then-current values, or changed or retired before the
+// walk reached it; nothing changed after the cursor opened is returned
+// with a sequence beyond it. Several cursors walk at once.
+func TestCursorCoverage(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	for round := range 50 {
+		s := newStore(t, output.StoreOptions{})
+		const n = 300
+		for i := range n {
+			if err := s.Set("out", keyN(t, i), stamped(uint32(rng.IntN(5)))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, upTo := s.Since(0)
+		cursors := []*output.Cursor{s.Cursor(upTo), s.Cursor(upTo)}
+		seen := []map[peermsg.Key]int{{}, {}}
+		touched := map[peermsg.Key]bool{} // changed or retired since upTo
+		done := []bool{false, false}
+		for !done[0] || !done[1] {
+			switch op := rng.IntN(4); op {
+			case 0:
+				k := keyN(t, rng.IntN(n+50))
+				if err := s.Set("out", k, stamped(uint32(5+rng.IntN(1000)))); err != nil {
+					t.Fatal(err)
+				}
+				touched[k] = true
+			case 1:
+				k := keyN(t, rng.IntN(n))
+				if err := s.RetireBatch(map[string][]peermsg.Key{"out": {k}}); err != nil {
+					t.Fatal(err)
+				}
+				touched[k] = true
+			default:
+				i := op - 2
+				if done[i] {
+					continue
+				}
+				got, more := cursors[i].Next(nil, 1+rng.IntN(20))
+				for _, e := range got {
+					if e.Seq > upTo {
+						t.Fatalf("round %d: entry %+v beyond %d", round, e, upTo)
+					}
+					if v, ok := s.Get("out", e.Key); !ok || v != e.Values {
+						t.Fatalf("round %d: entry %+v not current (%v %v)", round, e, v, ok)
+					}
+					seen[i][e.Key]++
+				}
+				done[i] = !more
+			}
+		}
+		for i := range cursors {
+			cursors[i].Close()
+			for j := range n {
+				k := keyN(t, j)
+				if c := seen[i][k]; c > 1 || c == 0 && !touched[k] {
+					t.Fatalf("round %d cursor %d: key %d returned %d times (touched %v)", round, i, j, c,
+						touched[k])
+				}
+			}
+		}
+	}
+}
+
+// BenchmarkCursorSlice measures one refresh slice of 1024 entries from a
+// store of 440000 keys (the frozen load's peak), with three other open
+// cursors, and the cost they add to Set (against Set with none).
+func BenchmarkCursorSlice(b *testing.B) {
+	const n = 440000
+	s, err := output.NewStore(tables, output.StoreOptions{MaxKeys: 1 << 20})
+	if err != nil {
+		b.Fatal(err)
+	}
+	keys := make([]peermsg.Key, n)
+	for i := range keys {
+		var a [16]byte
+		a[0], a[1], a[13], a[14], a[15] = 0x20, 0x01, byte(i>>16), byte(i>>8), byte(i)
+		keys[i], _ = peermsg.KeyFromAddr(netip.AddrFrom16(a))
+		if err := s.Set("out", keys[i], stamped(uint32(i%1000+1))); err != nil {
+			b.Fatal(err)
+		}
+	}
+	set := func(b *testing.B) {
+		i := 0
+		for b.Loop() {
+			i++
+			if err := s.Set("out", keys[i%n], stamped(uint32(i%1000+2))); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	b.Run("SetNoCursor", set)
+	_, upTo := s.Since(0)
+	for range 3 {
+		defer s.Cursor(upTo).Close()
+	}
+	b.Run("Next1024", func(b *testing.B) {
+		var buf []output.Entry
+		c := s.Cursor(upTo)
+		defer c.Close()
+		for b.Loop() {
+			var more bool
+			if buf, more = c.Next(buf[:0], 1024); !more {
+				c.Close()
+				c = s.Cursor(upTo)
+			}
+		}
+	})
+	b.Run("Set4Cursors", set)
 }

@@ -196,7 +196,12 @@ reads 0 through `table_gpt`, which fails `agg_meta`.
 - Aggregate updates stay ordinary (untimed). Teaches restart their HAProxy
   lifetimes (the phase 05 finding), which grants nothing: lifetime is not
   authority. A key HAProxy expires reads as missing (local).
-- Periodic refresh (review finding R2-F1): once every output table is
+- Periodic refresh (review finding R2-F1; **amended 2026-10-09**, see
+  Amendment (2026-10-09, refresh) at the end of the execution record:
+  the re-send is now spread over the interval in bounded slices, every
+  entry still re-sent within R. A pass starts every R/2, so the cost
+  below doubles: every R, each session sends every key in the store
+  twice, spread over the interval, not once at one instant): once every output table is
   taught, each session re-sends the whole output (each table's definition
   and every entry, unchanged ones included, under its generation) every
   refresh interval R, then writes the lease again after those values, as
@@ -595,3 +600,111 @@ reads 0 through `table_gpt`, which fails `agg_meta`.
     pinned builds (`artifacts/orch/ret/lab-test-1.log`) pass; the load
     effect is recorded in [18](18-load-qualification.md), Follow-up
     (2026-10-09, retirement).
+- Amendment (2026-10-09, refresh; orchestrator decision after the phase
+  18 retirement follow-up):
+  - Old rule (R2-F1): every refresh interval R each session re-sent the
+    whole output at once (every table's definition and every entry under
+    its generation), then wrote the lease again.
+  - Why it changed: phase 18 measured the cost at scale
+    ([18](18-load-qualification.md), Follow-up (2026-10-09,
+    retirement)). After the retirement change the refresh was the only
+    remaining burst: 200 s after the sessions connect (R = 10 min / 3)
+    every session queued its whole output (about 250000 keys) at once.
+    Output updates jumped from about 270k/s to 566k-813k/s, the queue
+    peaked at 1.0 MB, and HAProxy idle fell to 1%. That window produced
+    all 8 authority-loss samples per build and the churn p99 of
+    927/960 ms. The sweep's only queue bursts were at exactly +200 s and
+    +400 s.
+  - New rule: once every output table is taught, a session starts a
+    refresh pass every R/2. A pass walks the store in change order
+    (`output.Cursor`, oldest change first) over the entries the session
+    had already sent when the pass started (change sequence at most its
+    cursor `outSeq`). It re-sends them under the current generation in
+    slices of at most 1024 entries (`refreshSlice`, at most 48 KiB, well
+    under `SoftBacklog`), paced evenly over the first 3/4 of the pass
+    period (3R/8). The lease is written again after every slice, so a
+    marker still follows the values it certifies and never precedes
+    them. Entries changed after the pass started are skipped by the walk
+    and sent by the ordinary publish path, so every read that advances
+    `outSeq` still goes through the retirement check. A teach (resync
+    request) or a rotation still re-sends everything at once
+    (unchanged). It also abandons the pass in progress and restarts the
+    schedule: the next pass starts R/2 later. A reconnect starts a new
+    session, whose schedule starts after its teach as before. The
+    interval R (`peersession.Options.Refresh`, default a third of the
+    shortest aggregate expire), the marker semantics, and
+    `Stats.Refreshes` (now completed passes) keep their meaning;
+    `Stats.RefreshSlices` counts slices. The constants are fixed in
+    code, not configuration (`refreshPasses`, `refreshSlice`,
+    `refreshPaceNum/Den` in `peersession/output.go`).
+  - Coverage bound: while the session's output is not deferred for a
+    backlog, every entry in the store is sent under the session's
+    current generation at least once in every R. Two consecutive sends
+    of an unchanged entry fall in consecutive passes, so they are at
+    most one pass period plus the pacing span apart (R/2 + 3R/8 =
+    7R/8). The remaining R/8 absorbs loop latency. The bound holds from
+    the teach (first pass R/2 later) and across a rotation or resync
+    teach, whose re-send restarts the schedule. During a pass, a
+    retirement or change only removes an entry from the walk: the
+    cursor moves past an entry that is unlinked. A retired key is never
+    sent again. A changed key is sent by publish when it changes, and by
+    the next pass. A withdrawal rotates the generation, re-sends the
+    rest at once, and restarts the schedule. A slice, like all output,
+    waits while more than `SoftBacklog` bytes are queued, and so do the
+    markers that would certify it. Under a backlog the bound stretches
+    by the deferral, which is fail-safe, as before.
+  - Cost: each session re-sends the output twice per R instead of once,
+    spread out instead of in one burst. That is 2 × keys / R updates per
+    second per session: about 2500-4400 updates/s at the frozen load's
+    250000-440000 keys with R = 200 s, against about 67000/s of live
+    updates per session. The proof needs the second pass because the
+    walk order is by change sequence, and a single pass paced over R
+    cannot bound the visit time of an entry whose neighbours retire.
+    Benchmark (`BenchmarkCursorSlice`, 440000 keys, AMD EPYC 7371): one
+    1024-entry slice reads in about 14 µs under the store lock. A whole
+    pass reads in about 6 ms per session, spread over 75 s, against one
+    `Changes(0)` copy and sort of the whole store per refresh before.
+    With four open cursors, `Store.Set` costs 194-214 ns/op, against
+    207-244 ns/op with none (noise).
+  - Proofs preserved: a marker certifies only values its session wrote
+    ahead of it. A slice re-sends, in the session's ordered stream, only
+    values the session already sent (sequence at most `outSeq`), read
+    afresh under the store lock, so it never sends an older value after
+    a newer one. Retirement (Amendment (2026-10-09)) is unchanged:
+    slices never advance `outSeq`. A key retired before a slice reaches
+    it is not sent. A slice that re-sent a zero before its retirement
+    re-sent a zero the session had already read, which decides as
+    absent. A withdrawal still rotates before the next marker. A slice
+    written under the old generation in the same loop iteration as a
+    rotation precedes the rotation's full re-send and its marker, so it
+    is never certified.
+  - Evidence: `TestRefreshSchedule` (`peersession`, simulated clock, R =
+    60 s, 2500 keys). Each pass sends 3 slices of at most 1024 entries
+    (never more than a slice in one step), and each step's values come
+    before its marker. The maximum gap between sends of a key is 48.6 s
+    (7R/8 + one 0.1 s step allowed), from the rotation's re-send to the
+    next pass's last slice. A key changed mid-pass is sent by publish. A
+    sent zero retired mid-pass causes no rotation and is never sent
+    again. A withdrawal mid-pass rotates once, re-sends all remaining
+    keys at once, closes the pass, and schedules the next pass R/2
+    later. It fails against the old rule (a whole-output step).
+    `TestRefreshSliceBounds`: slice size against `SoftBacklog`, pacing
+    within 3R/8, and period plus pacing within 7R/8. `TestCursor`,
+    `TestCursorCoverage` (`output`): the walk returns every entry
+    present when it opened at most once, with current values, unless the
+    entry was changed or retired first, under random interleavings with
+    two cursors. `TestOutputRefresh` (fake peer, real time, R = 800 ms,
+    2500 keys) replaces the whole-output check. Every slice is preceded
+    by the aggregate definition and followed by the marker, slices hold
+    at most 1024 updates and arrive apart, every key is re-sent within R
+    (maximum gap 638-647 ms against 700 ms = 7R/8), and 4 passes ran in
+    2 s. `TestLiveFreshnessExpiredKey` "refreshed" now requires at least
+    16 passes in 9 s. `TestLiveFreshnessReloadOverwrite` keeps its
+    regain-within-R assertion. On both pinned builds it now regains
+    authority 1 ms-5.0 s after the old process resumes (R = 10 s; was
+    7.6-10.0 s), and "refreshed" ran 17 passes with all 900 decisions
+    aggregate. Gates: `make check` (`artifacts/orch/refresh/check-1.log`)
+    and `make lab-test` on both pinned builds
+    (`artifacts/orch/refresh/lab-test-1.log`) pass. Load: the frozen
+    `make load` passes on both builds; see [18](18-load-qualification.md),
+    Follow-up (2026-10-09, refresh).

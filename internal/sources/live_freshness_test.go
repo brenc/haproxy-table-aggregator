@@ -532,8 +532,9 @@ func TestLiveFreshnessLease(t *testing.T) {
 // selects local protection under a live lease, even though the
 // aggregator still holds its value: with the periodic refresh disabled,
 // HAProxy expires aggregate entries not re-sent within the table's
-// expire. With the refresh (a third of the expire by default), an
-// unchanged key stays present and authoritative.
+// expire. With the refresh (every entry re-sent within a third of the
+// expire by default, in passes every half of that), an unchanged key
+// stays present and authoritative.
 func TestLiveFreshnessExpiredKey(t *testing.T) {
 	const period = time.Second // entries expire after 3 s
 	t.Run("refresh disabled", func(t *testing.T) {
@@ -568,11 +569,13 @@ func TestLiveFreshnessExpiredKey(t *testing.T) {
 			}
 		}
 		st := status(t, f.m, "a").Stats
-		if st.Refreshes < 6 {
-			t.Fatalf("%d refreshes in %v, want one per second", st.Refreshes, 3*lab.ExpiryFactor*period)
+		// A pass starts every R/2 (0.5 s): at least 16 complete in 9 s.
+		if st.Refreshes < 16 {
+			t.Fatalf("%d refresh passes in %v, want one every half second", st.Refreshes,
+				3*lab.ExpiryFactor*period)
 		}
-		t.Logf("unchanged key authoritative in all %d decisions over three table expires; %d refreshes", len(ds),
-			st.Refreshes)
+		t.Logf("unchanged key authoritative in all %d decisions over three table expires; %d refresh passes",
+			len(ds), st.Refreshes)
 	})
 }
 

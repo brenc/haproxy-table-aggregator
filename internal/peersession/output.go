@@ -54,11 +54,63 @@ func (c *Conn) teach(ctx context.Context) error {
 	return nil
 }
 
-// refresh re-sends the whole output when it is due (see
-// Options.Refresh): every entry of every taught table under this
-// session's generation, then the lease again. Like a teach, it writes the
-// values before the marker, so a marker still certifies only values this
-// session wrote ahead of it.
+// Periodic refresh schedule (see Options.Refresh, R below). Once every
+// output table is taught, the session walks the output in passes: a pass
+// starts every R/refreshPasses and re-sends, under the session's current
+// generation, every entry it had already sent when the pass started, in
+// slices of at most refreshSlice entries paced evenly over the first
+// refreshPaceNum/refreshPaceDen of the pass period, writing the lease
+// again after each slice. Entries changed after the pass started are
+// sent by publish instead (output.Cursor skips them).
+//
+// Coverage bound: an entry present in the store is sent under the current
+// generation at least once in every R. Two consecutive sends of an
+// unchanged entry fall in consecutive passes, at most one pass period
+// plus the pacing span apart (R/2 + 3R/8 = 7R/8); the remaining R/8
+// absorbs loop latency. A teach or rotation (resend) sends everything at
+// once and restarts the schedule, its first pass one pass period later,
+// so the bound holds across it; a retirement or a change during a pass
+// only removes an entry from the walk (output.Cursor). The bound assumes
+// output is not deferred for a backlog: a slice, like any output, waits
+// while more than SoftBacklog bytes are queued, and so do the markers
+// that would certify it. A slice queues at most refreshSlice entries
+// (refreshSlice × output.MaxUpdateLen = 48 KiB, well under SoftBacklog),
+// so the refresh no longer queues the whole output at one instant ahead
+// of the session's live changes and markers.
+const (
+	refreshSlice   = 1024
+	refreshPasses  = 2
+	refreshPaceNum = 3
+	refreshPaceDen = 4
+)
+
+// refreshPass is the progress of the current refresh pass.
+type refreshPass struct {
+	cur   *output.Cursor // nil between passes
+	start time.Time
+	sent  int
+	buf   []output.Entry
+}
+
+// refreshPeriod returns how often a refresh pass starts for interval r.
+func refreshPeriod(r time.Duration) time.Duration { return r / refreshPasses }
+
+// sliceDue returns when the next slice of a pass that started at start
+// for interval r is due, after sent of at most total entries: the walk
+// is paced evenly over refreshPaceNum/refreshPaceDen of the pass period.
+func sliceDue(start time.Time, r time.Duration, sent, total int) time.Time {
+	if total <= 0 || sent >= total {
+		sent, total = 1, 1
+	}
+	span := float64(refreshPeriod(r)) * refreshPaceNum / refreshPaceDen
+	return start.Add(time.Duration(span * float64(sent) / float64(total)))
+}
+
+// refresh sends the next refresh slice when it is due (see the schedule
+// above): entries this session has sent before, read afresh from the
+// store, under its generation, then the lease again. Like a teach, it
+// writes the values before the marker, so a marker still certifies only
+// values this session wrote ahead of it.
 func (c *Conn) refresh(ctx context.Context, now time.Time) error {
 	if c.opts.Output == nil || c.opts.Refresh <= 0 {
 		return nil
@@ -69,17 +121,60 @@ func (c *Conn) refresh(ctx context.Context, now time.Time) error {
 		}
 	}
 	if c.refreshAt.IsZero() {
-		c.refreshAt = now.Add(c.opts.Refresh)
+		c.refreshAt = now.Add(refreshPeriod(c.opts.Refresh))
 		return nil
 	}
 	if now.Before(c.refreshAt) {
 		return nil
 	}
-	if err := c.resend(ctx, false); err != nil {
+	p := &c.pass
+	if p.cur == nil {
+		// Only entries up to outSeq: later ones publish sends, which
+		// keeps every read that advances outSeq in publish (see
+		// retirements).
+		p.cur = c.opts.Output.Cursor(c.outSeq)
+		p.start, p.sent = now, 0
+	}
+	var more bool
+	p.buf, more = p.cur.Next(p.buf[:0], refreshSlice)
+	for _, e := range p.buf {
+		t := c.outNames[e.Table]
+		if c.outSel != t.id {
+			if err := c.appendDefinition(t); err != nil {
+				return err
+			}
+		}
+		if err := c.appendOutUpdate(ctx, t, e, true); err != nil {
+			return err
+		}
+	}
+	if err := c.flushOut(ctx); err != nil {
 		return err
 	}
+	if len(p.buf) > 0 {
+		p.sent += len(p.buf)
+		c.refreshSlices.Add(1)
+		c.leaseAfterTeach()
+	}
+	if more {
+		c.refreshAt = sliceDue(p.start, c.opts.Refresh, p.sent, p.cur.Total())
+		return nil
+	}
+	c.endRefreshPass()
 	c.refreshes.Add(1)
+	c.refreshAt = p.start.Add(refreshPeriod(c.opts.Refresh))
+	if c.refreshAt.Before(now) {
+		c.refreshAt = now
+	}
 	return nil
+}
+
+// endRefreshPass abandons or closes the current refresh pass, if any.
+func (c *Conn) endRefreshPass() {
+	if c.pass.cur != nil {
+		c.pass.cur.Close()
+		c.pass.cur = nil
+	}
 }
 
 // retirements records r, read together with the changes after c.outSeq,
@@ -115,9 +210,10 @@ func (c *Conn) rotate() error {
 }
 
 // resend sends every ready table's definition and entries, records the
-// store sequence it is current to, and makes the next publish write the
-// lease again. It first rotates the generation if rotate is set or the
-// store retired a key that requires it (see retirements).
+// store sequence it is current to, makes the next publish write the
+// lease again, and restarts the refresh schedule. It first rotates the
+// generation if rotate is set or the store retired a key that requires
+// it (see retirements).
 func (c *Conn) resend(ctx context.Context, rotate bool) error {
 	entries, seq, retired := c.opts.Output.Changes(0)
 	if c.retirements(retired) || rotate {
@@ -147,8 +243,10 @@ func (c *Conn) resend(ctx context.Context, rotate bool) error {
 	}
 	c.outSeq = seq
 	c.leaseAfterTeach()
+	// Everything was just sent: restart the refresh schedule from here.
+	c.endRefreshPass()
 	if !c.refreshAt.IsZero() {
-		c.refreshAt = time.Now().Add(c.opts.Refresh)
+		c.refreshAt = time.Now().Add(refreshPeriod(c.opts.Refresh))
 	}
 	return nil
 }

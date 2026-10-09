@@ -19,9 +19,10 @@ import (
 // key, written under the old session's generation. The new session's
 // markers never certify it; the old process's marker, taught the same
 // way, certifies at most the old session's values until its own deadline.
-// The session's periodic refresh re-sends the key under its own
-// generation, so the key regains authority within the refresh interval
-// even when its value never changed.
+// The session's periodic refresh re-sends every key under its own
+// generation at least once per refresh interval (in slices spread over
+// it), so the key regains authority within the interval even when its
+// value never changed.
 //
 // It runs with both reload styles (see TestLiveFreshnessReload).
 func TestLiveFreshnessReloadOverwrite(t *testing.T) {

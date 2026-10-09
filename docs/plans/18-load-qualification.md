@@ -1,6 +1,6 @@
 # 18 — Load qualification
 
-Status: blocked (qualification failure: latency target; owner decision needed)
+Status: complete
 
 Depends on: [17](17-compatibility-ci.md).
 
@@ -60,17 +60,21 @@ and are not replaced by this longer-retention benchmark.
 
 - [x] Both steady and churn runs achieve the frozen offered workload, or report
       qualification failure with generator/system bottlenecks distinguished.
-      (3.4.6 achieved both; 3.2.25 churn overran its schedule by 2.05 s and
-      is reported as a shortfall; HAProxy, host, and generator concurrency
-      are not separable on this host, stated below.)
+      (Baseline: 3.4.6 achieved both; 3.2.25 churn overran its schedule by
+      2.05 s and was reported as a shortfall. After the follow-ups both
+      builds achieve both steps in two runs each. HAProxy, host, and
+      generator concurrency are not separable on this host, stated below.)
 - [x] Correctness samples and resource bounds pass at 100,000 active keys/source.
       (No wrong value, oracle mismatch, or early zero; every decayed key
       reached an authoritative 0 on every node. How late the zeros
       arrived is a latency failure, counted under the next item.)
-- [ ] Healthy end-to-end p99 is at most 250 ms; authority loss/timeouts are reported
+- [x] Healthy end-to-end p99 is at most 250 ms; authority loss/timeouts are reported
       and cannot be excluded to manufacture a passing percentile.
-      **FAILED on both builds** (reported, not excluded; see Results),
-      including the decay zeros (`decay_zero_lag`, `decay_timeouts`).
+      (Baseline: FAILED on both builds, reported, not excluded; see
+      Results. After the retirement and refresh follow-ups: passed on both
+      builds in two runs each, churn p99 188 to 247 ms, zero authority
+      loss and timeouts, decay zeros within bound; see the Follow-up
+      entries and the closeout caveats.)
 - [x] Peak memory includes source copies, output state, queues, and resync overhead.
 - [x] An aggregator restart at populated cardinality reports recovery duration
       and obeys fallback/readiness rules without replay inflation.
@@ -91,7 +95,9 @@ quiet benchmark adjustment. This phase does not justify production enforcement.
 - Commands: `make load` (frozen baseline, each pinned build after
   `scripts/verify-haproxy.sh`, about 17 minutes per build) and `make
   load-sweep` (labelled sweep, about 7.5 minutes per build); `make load
-  HAPROXY_VERSIONS=3.4.6` runs one build. Both are the phase 16 runner
+  HAPROXY_VERSIONS=3.4.6` runs one build. Each runs every build in
+  `HAPROXY_VERSIONS` (default both), each from its own guarded path;
+  setting `HTA_HAPROXY` does not restrict them to one build. Both are the phase 16 runner
   (`cmd/htaqualify -manifest internal/qualify/load.json` or
   `load-sweep.json`), so they refuse to run without `HTA_HAPROXY` (exit
   2), pin the guarded digest, and write
@@ -492,3 +498,107 @@ and CPU, host idle time, and the daemon's CPU and queues, per phase):
   keeping the marker after the values each slice certifies, or stagger
   the refresh across sessions. Then re-run `make load` unchanged. The
   phase 18 Status, acceptance boxes, and README box are unchanged here.
+- Follow-up (2026-10-09, refresh): the step proposed above, as the
+  orchestrator scoped it ([06](06-freshness-gate.md) Amendment
+  (2026-10-09, refresh)). The periodic refresh is now sliced. A pass
+  starts every R/2 and re-sends the entries the session had already
+  sent, walked in change order, in slices of at most 1024 entries
+  paced over 3R/8. The lease follows each slice. Every entry is still
+  re-sent within R (at most 7R/8 apart without a backlog). Recipe,
+  manifests, and targets unchanged; manifest SHA-256 identical
+  (`8fbcdc41401cf54010c9b1db91e00ce77b5d0b0548a672ea4a2e6883521eb937`).
+  Tree: HEAD 342f23f plus the follow-up's uncommitted changes. Gates
+  first: `make check` pass (`artifacts/orch/refresh/check-1.log`),
+  `make lab-test` both builds exit 0
+  (`artifacts/orch/refresh/lab-test-1.log`). Reports:
+  `artifacts/load/20261009T115609Z-haproxy-3.4.6-56332c5/` (log
+  `artifacts/refresh/load-3.4.6.log`),
+  `artifacts/load/20261009T121253Z-haproxy-3.2.25-70469d3/`
+  (`artifacts/refresh/load-3.2.25.log`), sweep
+  `artifacts/load/20261009T122937Z-haproxy-3.4.6-56332c5/`
+  (`artifacts/refresh/load-sweep-3.4.6.log`).
+
+  | Frozen `make load` (retirement → refresh) | 3.4.6                           | 3.2.25                          |
+  | ----------------------------------------- | ------------------------------- | ------------------------------- |
+  | Verdict                                   | 5 violations → **PASSED**       | 5 violations → **PASSED**       |
+  | Propagation p99 steady                    | 83.5 → 96.7 ms                  | 118.6 → 171.5 ms                |
+  | Propagation p99 churn                     | 927.3 → **246.5 ms**            | 959.7 → **238.1 ms**            |
+  | Authority-loss samples (steady + churn)   | 0 + 8 → **0 + 0**               | 0 + 8 → **0 + 0**               |
+  | Decay: max node lag / decay_timeouts      | 1865 → 235 ms / 15 → 0          | 1108 → 122 ms / 15 → 0          |
+  | Restart recovery (readyz)                 | 12.6 → 11.4 s                   | 9.4 → 9.4 s                     |
+  | Daemon peak RSS                           | 629 → 629 MiB                   | 641 → 629 MiB                   |
+  | Churn max output queue / publication lag  | 1.0 MB → 31.8 kB / 788 → 539 ms | 328 kB → 32.3 kB / 589 → 422 ms |
+  | Churn accepted / schedule overrun         | 100% / 0.15 → 0.01 s            | 100% / 0.00 → 0.08 s            |
+
+  Every check in both reports passes, with no violations. The
+  +200 s burst is gone. In the monitor series the largest
+  output-update rate is now 362k/s (3.4.6) and 355k/s (3.2.25), at
+  churn's own load, against 566k-813k/s at +200 s before. The largest
+  queue sample is 32 kB in either run, against 1.0 MB and 328 kB, and it is not
+  tied to the refresh instant. The decay samples no longer share a
+  burst window, so `decay_zero_lag` and `decay_timeouts` are within
+  bounds. The measurement limitation recorded above still stands, and
+  the driver is unchanged: `nativeRate` reads an empty CLI reply during
+  a burst as an absent key. The bursts that exposed it are gone, not
+  the limitation.
+  Margins are thin in this run. Churn p99 is 246.5 and 238.1 ms against
+  250. The 3.2.25 steady p99 rose from 118.6 to 171.5 ms within the
+  bound.
+
+  Second run per build (the reviewer's independent repeat on the same
+  tree and manifest; log `artifacts/orch/refresh/review/load-repeat-3.4.6.log`):
+
+  | Repeat run                      | 3.4.6                                                   | 3.2.25                                                   |
+  | ------------------------------- | ------------------------------------------------------- | -------------------------------------------------------- |
+  | Report                          | `artifacts/load/20261009T124351Z-haproxy-3.4.6-56332c5` | `artifacts/load/20261009T130035Z-haproxy-3.2.25-70469d3` |
+  | Verdict                         | PASSED, 0 violations                                    | PASSED, 0 violations                                     |
+  | Propagation p99 steady          | 92.1 ms                                                 | 77.0 ms                                                  |
+  | Propagation p99 churn (max)     | 190.1 ms (239.7)                                        | 187.8 ms (236.5)                                         |
+  | Authority loss (steady + churn) | 0 + 0                                                   | 0 + 0                                                    |
+  | Decay max node lag              | 123 ms                                                  | 123 ms                                                   |
+  | Restart recovery                | 10.7 s                                                  | 10.5 s                                                   |
+  | Daemon peak RSS                 | 632 MiB                                                 | 648 MiB                                                  |
+
+  Between the two runs of one tree, churn p99 spreads by about 56 ms
+  on 3.4.6 (190.1-246.5) and about 50 ms on 3.2.25 (187.8-238.1). The
+  3.2.25 steady p99 moved from 171.5 to 77.0 ms. Two runs per build do
+  not establish a distribution; the first run's figures are the higher
+  pair. In
+  the stage breakdown the churn tail is publication (traced p99
+  "published" 219 ms on 3.4.6 and 231 ms on 3.2.25; publisher pass max
+  199/166 ms, host 6.4 of 8 CPUs busy, HAProxy idle 2-4%), not delivery
+  (published→all nodes p99 76/34 ms).
+
+  | Sweep, 3.4.6 (offered/source) | retirement: p99, loss          | refresh: accepted, p99, authority loss |
+  | ----------------------------- | ------------------------------ | -------------------------------------- |
+  | 1000                          | 14.8 ms, 0                     | 100%, 20.5 ms, 0                       |
+  | 2500                          | 13.7 ms, 0                     | 100%, 21.2 ms, 0                       |
+  | 5000                          | 18.6 ms, 0                     | 100%, 78.4 ms, 0                       |
+  | 7500                          | 37.3 ms, 0                     | 100%, 29.9 ms, 0                       |
+  | 10000                         | 53.0 ms, 0                     | 100%, 77.0 ms, 0                       |
+  | 12500                         | 105.3 ms, 0                    | 100%, 96.1 ms, 0                       |
+  | 15000                         | shortfall (+1.15 s), 1528.2, 9 | shortfall (+3.56 s), 153.2 ms, 0       |
+
+  The sweep has no refresh burst. Its largest queue sample is 18 kB,
+  at 12500/s. At 15000/s/source the propagation p99 is 153 ms with no
+  authority loss, but the offered rate is still not sustained: the
+  last answer came 3.56 s after the schedule's end. That is the
+  throughput boundary on this 8-CPU host, with the generator sharing
+  the CPUs, not a refresh effect. The phase 18 Status, acceptance
+  boxes, and README box are unchanged here; the orchestrator decides
+  from this evidence.
+- Closeout (orchestrator, 2026-10-09): after the retirement and refresh
+  follow-ups (phase 06 amendments, commits `342f23f` and this one), the
+  frozen workload passes on both pinned builds in two runs each with
+  every violation class at zero (reports above). The p99 item is ticked
+  on that evidence, with its caveats recorded: churn p99 between 188
+  and 247 ms against 250 ms across the four runs, two runs per build do
+  not establish a distribution, throughput at 15,000 req/s per source
+  is limited by the shared 8-CPU host rather than the daemon, and a
+  passing local experiment is not production qualification. Final gates
+  on the reviewed tree: `make check` (`artifacts/orch/refresh/check-3.log`),
+  full `make lab-test` on both versions
+  (`artifacts/orch/refresh/lab-test-1.log`, exit 0; later edits were
+  comments and documentation only). Owner options left open: more
+  repeat runs, proposal (2) on decay-driven output churn, and proposal
+  (3) on the declared benchmark host.
