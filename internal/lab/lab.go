@@ -189,6 +189,7 @@ type Lab struct {
 	// Record identifies the toolchain and binary used for this run.
 	Record RunRecord
 
+	traffic   trafficCounter
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -314,6 +315,7 @@ func Start(ctx context.Context, opts Options) (_ *Lab, err error) {
 			return nil, startErr
 		}
 	}
+	l.registerTraffic()
 	return l, nil
 }
 
@@ -381,6 +383,7 @@ func (l *Lab) Node(name string) *Node {
 // more than once.
 func (l *Lab) Close() error {
 	l.closeOnce.Do(func() {
+		l.unregisterTraffic()
 		var errs []error
 		for _, n := range l.Nodes {
 			errs = append(errs, n.stop())

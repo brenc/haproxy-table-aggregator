@@ -124,6 +124,13 @@ func (c *Client) Send(ctx context.Context, addr, clientIP string) (Response, err
 		req.Header.Set(ClientHeader, clientIP)
 	}
 	res, err := c.http.Do(req)
+	if tc := countTraffic(addr); tc != nil {
+		status := 0
+		if err == nil {
+			status = res.StatusCode
+		}
+		tc.request(status, err)
+	}
 	if err != nil {
 		return resp, fmt.Errorf("request %s: %w", id, err)
 	}
@@ -193,6 +200,9 @@ func (c *Client) Probe(ctx context.Context, addr, clientIP string) (ProbeRespons
 	}
 	req.Header.Set(ClientHeader, clientIP)
 	res, err := c.http.Do(req)
+	if tc := countTraffic(addr); tc != nil {
+		tc.probe(err)
+	}
 	if err != nil {
 		return out, fmt.Errorf("probe: %w", err)
 	}

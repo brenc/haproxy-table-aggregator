@@ -18,6 +18,7 @@ import (
 	"github.com/brenc/haproxy-table-aggregator/internal/aggregate"
 	"github.com/brenc/haproxy-table-aggregator/internal/diag"
 	"github.com/brenc/haproxy-table-aggregator/internal/lab"
+	"github.com/brenc/haproxy-table-aggregator/internal/lab/labtest"
 	"github.com/brenc/haproxy-table-aggregator/internal/output"
 	"github.com/brenc/haproxy-table-aggregator/internal/peermsg"
 	"github.com/brenc/haproxy-table-aggregator/internal/peersession"
@@ -160,7 +161,7 @@ func (e *e2e) matchTables(what string) {
 func (e *e2e) tableDiff() string {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	for _, n := range []*lab.Node{e.a, e.b} {
+	for _, n := range e.nodes {
 		tb, err := n.ShowTable(ctx, lab.LabTable)
 		if err != nil {
 			e.t.Fatal(err)
@@ -219,8 +220,32 @@ func (e *e2e) waitSource(src, what string, timeout time.Duration, pred func(snap
 // responder through the lab listeners of both nodes.
 func (e *e2e) responderTotal(client string) int {
 	k := key(e.t, client).String()
-	return e.l.Responder.Count(lab.Observation{Node: "a", Listener: "lab", Key: k}) +
-		e.l.Responder.Count(lab.Observation{Node: "b", Listener: "lab", Key: k})
+	total := 0
+	for _, n := range e.nodes {
+		total += e.l.Responder.Count(lab.Observation{Node: n.Name, Listener: "lab", Key: k})
+	}
+	return total
+}
+
+// passEdge is how far before a finished reply's log stamp a lease may
+// certify data without contradicting it: a publisher pass reads its wall
+// time W before it reads the roster, and the applied-event log stamps a
+// reply after the store applied it, so a lease on values evaluated once
+// the source was synchronized can carry a W slightly before the stamp
+// (phase 12 saw up to 62 µs, a race-detector run under full-suite load
+// 335 µs). Certifying fresher values as current at an earlier W only
+// ends authority sooner.
+const passEdge = time.Millisecond
+
+// measureExcess records how far the daemon's total for a key exceeds
+// the requests the responder saw for it: a replayed or inherited
+// contribution counted twice shows as a positive excess.
+func measureExcess(t *testing.T, what string, total uint64, responder int) {
+	t.Helper()
+	labtest.Measure(t, labtest.Measurement{
+		Name: "replay_total_excess", Value: float64(total) - float64(responder), Unit: "count", Bound: 0,
+		Start: what, End: "the daemon's complete total compared with the responder's count",
+	})
 }
 
 // TestLiveRestartRecovery restarts the daemon with empty memory while
@@ -295,7 +320,7 @@ func TestLiveRestartRecovery(t *testing.T) {
 	if first == nil || sa.finished.IsZero() || sb.finished.IsZero() {
 		t.Fatalf("first lease %v, finished replies a %v b %v", first, sa.finished, sb.finished)
 	}
-	if first.Before(sa.finished) || first.Before(sb.finished) {
+	if first.Before(sa.finished.Add(-passEdge)) || first.Before(sb.finished.Add(-passEdge)) {
 		t.Errorf("first lease certified data at %v, before a finished %v / b finished %v", first,
 			sa.finished.Sub(*first), sb.finished.Sub(*first))
 	}
@@ -312,6 +337,7 @@ func TestLiveRestartRecovery(t *testing.T) {
 	if !tot.Complete || tot.Uncertain || tot.Sum != uint64(want) {
 		t.Errorf("total %+v, responder %d", tot, want)
 	}
+	measureExcess(t, "restart with empty memory and full replay", tot.Sum, want)
 	for _, c := range tot.Sources {
 		if c.HeldOver || c.Session != 1 {
 			t.Errorf("contribution %+v", c)
@@ -558,20 +584,42 @@ func TestLiveQuietAndPartition(t *testing.T) {
 	cut := time.Now()
 	p.set(e.a.PeersAddr, true)
 	var aLocal, bLocal time.Time
+	prev := map[string]time.Time{"a": cut, "b": cut}
+	fallbackProbes := map[string]int{}
 	for aLocal.IsZero() || bLocal.IsZero() {
 		if time.Since(cut) > 10*time.Second {
 			t.Fatalf("no local fallback within 10 s: a %v, b %v; publisher %+v", aLocal, bLocal, e.d.pub.Stats())
 		}
-		if pr := e.probe(e.a, client); aLocal.IsZero() && !liveMarker(pr) {
-			aLocal = time.Now()
-		}
-		if pr := e.probe(e.b, client); bLocal.IsZero() && !liveMarker(pr) {
-			if pr.MetaGen != 0 {
-				t.Errorf("node b fell back without the revocation marker: %+v", pr)
+		if aLocal.IsZero() {
+			at := time.Now()
+			if pr := e.probe(e.a, client); !liveMarker(pr) {
+				aLocal = at
+			} else {
+				prev["a"] = at
 			}
-			bLocal = time.Now()
+			fallbackProbes["a"]++
+		}
+		if bLocal.IsZero() {
+			at := time.Now()
+			if pr := e.probe(e.b, client); !liveMarker(pr) {
+				if pr.MetaGen != 0 {
+					t.Errorf("node b fell back without the revocation marker: %+v", pr)
+				}
+				bLocal = at
+			} else {
+				prev["b"] = at
+			}
+			fallbackProbes["b"]++
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+	for n, at := range map[string]time.Time{"a": aLocal, "b": bLocal} {
+		labtest.Measure(t, labtest.Measurement{
+			Name: "fallback_after_silent_failure", Value: labtest.MS(at.Sub(cut)), Unit: "ms", Bound: 10000,
+			Start:        "node a's connection silently blackholed (no data, FIN, or RST)",
+			End:          "first probe on node " + n + " without a live lease marker (local decisions)",
+			ResolutionMS: 5, UncertaintyMS: labtest.MS(at.Sub(prev[n])), Samples: fallbackProbes[n],
+		})
 	}
 	revoked := e.d.pub.Stats()
 	rep, _ := e.d.snap.Source("a")

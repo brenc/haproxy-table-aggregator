@@ -1,0 +1,7 @@
+{"Action":"start","Package":"example/p"}
+{"Action":"run","Package":"example/p","Test":"TestA"}
+{"Action":"output","Package":"example/p","Test":"TestA","Output":"=== RUN   TestA\n"}
+{"Action":"output","Package":"example/p","Output":"panic: test timed out after 1s\n"}
+{"Action":"output","Package":"example/p","Output":"\trunning tests:\n"}
+{"Action":"output","Package":"example/p","Output":"\t\tTestA (1s)\n"}
+{"Action":"fail","Package":"example/p","Elapsed":1.01}

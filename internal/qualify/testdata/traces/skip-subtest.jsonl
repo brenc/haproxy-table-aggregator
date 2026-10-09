@@ -1,0 +1,7 @@
+{"Action":"start","Package":"example/p"}
+{"Action":"run","Package":"example/p","Test":"TestA"}
+{"Action":"run","Package":"example/p","Test":"TestA/sub"}
+{"Action":"output","Package":"example/p","Test":"TestA/sub","Output":"    a_test.go:9: HTA_HAPROXY not set\n"}
+{"Action":"skip","Package":"example/p","Test":"TestA/sub","Elapsed":0}
+{"Action":"pass","Package":"example/p","Test":"TestA","Elapsed":0}
+{"Action":"pass","Package":"example/p","Elapsed":0.1}

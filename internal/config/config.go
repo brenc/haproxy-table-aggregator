@@ -356,6 +356,12 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// MarshalJSON writes d as a quoted Go duration string, the form
+// UnmarshalJSON reads.
+func (d Duration) MarshalJSON() ([]byte, error) {
+	return json.Marshal(time.Duration(d).String())
+}
+
 // File is the JSON document. Omitted optional fields take defaults.
 type File struct {
 	LocalPeer                    string       `json:"local_peer"`

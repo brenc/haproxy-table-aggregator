@@ -120,6 +120,9 @@ func startTLSE2E(t *testing.T, opts lab.Options, mode tlsMode, adjust func(*peer
 		e.nodes = append(e.nodes, l.Node(name))
 	}
 	e.a, e.b = l.Node("a"), l.Node("b")
+	// The e2e helpers (waitLeased, tableDiff) cover a and b only, as
+	// before; the TLS tests track every node in tlsE2E.nodes.
+	e.e2e.nodes = []*lab.Node{e.a, e.b}
 	if e.c, err = lab.NewClient(nil); err != nil {
 		t.Fatal(err)
 	}

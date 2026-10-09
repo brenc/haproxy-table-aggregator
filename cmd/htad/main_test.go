@@ -60,6 +60,7 @@ func writeConfig(t *testing.T, doc string) string {
 	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	labtest.RecordConfig(t, "htad.json", []byte(doc))
 	return path
 }
 

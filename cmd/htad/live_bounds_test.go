@@ -2,14 +2,19 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/brenc/haproxy-table-aggregator/internal/lab"
+	"github.com/brenc/haproxy-table-aggregator/internal/lab/labtest"
+	"github.com/brenc/haproxy-table-aggregator/internal/output"
 	"github.com/brenc/haproxy-table-aggregator/internal/rate"
 	"github.com/brenc/haproxy-table-aggregator/internal/snapshot"
+	"github.com/brenc/haproxy-table-aggregator/internal/sources"
 )
 
 // TestLiveSourceEviction fills node a's 8-entry input table so that stock
@@ -108,4 +113,52 @@ func TestLiveSourceEviction(t *testing.T) {
 	if late := ready.Sub(want); late < 0 || late > 2*time.Second {
 		t.Fatalf("ready %v after the lost estimate's zero", late)
 	}
+}
+
+// TestLiveCapacityFallback fills node a's input past the daemon's
+// max_source_entries: the refused key degrades the source visibly
+// (reason capacity), the lease is revoked, and every node falls back to
+// local protection at once, measured by HAProxy's decisions, and stays
+// local while the overload lasts.
+func TestLiveCapacityFallback(t *testing.T) {
+	var refusedAt atomic.Pointer[time.Time]
+	h := hooks{applied: func(_ sources.Event, err error) {
+		if errors.Is(err, snapshot.ErrCapacity) {
+			now := time.Now()
+			refusedAt.CompareAndSwap(nil, &now)
+		}
+	}}
+	e := startE2EFull(t, h, lab.Options{}, e2eOptions{extra: `"max_source_entries": 64`})
+	e.waitLeased()
+	w := e.watchNodes()
+	time.Sleep(300 * time.Millisecond)
+	preload(t, e.a, 0xca, 80)
+	deadline := time.Now().Add(10 * time.Second)
+	for refusedAt.Load() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("no key refused for capacity")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	refused := *refusedAt.Load()
+	time.Sleep(output.MaxLease + 500*time.Millisecond)
+	obs := w.end()
+	for _, n := range e.nodes {
+		v := labtest.MeasureAuthorityEnd(t, "fallback_after_capacity_exhaustion",
+			"node "+n.Name+": the daemon refused node a's 65th key (max_source_entries 64)", refused,
+			leaseDecisions(obs[n.Name]), output.MaxLease, faultProbeEvery)
+		if v > output.MaxLease {
+			t.Errorf("node %s fell back %v after the capacity refusal", n.Name, v)
+		}
+	}
+	ds := e.d.diag.Status()
+	if a := diagSource(t, ds, "a"); a.Reason != snapshot.CauseCapacity || ds.Authority.Leased {
+		t.Errorf("capacity diagnostics: source a %s, authority %+v", a.Reason, ds.Authority)
+	}
+	rep, _ := e.d.snap.Source("a")
+	if rep.Entries > 64 {
+		t.Errorf("source a holds %d entries above its cap of 64", rep.Entries)
+	}
+	t.Logf("capacity: source a %s (%s), %d entries; authority %s", rep.State, rep.Reason, rep.Entries,
+		ds.Authority.Reason)
 }

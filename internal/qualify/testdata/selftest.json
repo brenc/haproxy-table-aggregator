@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "seed": 7,
+  "race": false,
+  "packages": [
+    {"path": "./internal/qualify/selftest", "timeout": "20s", "env": {"HTA_QUALIFY_SELFTEST": "1"}}
+  ],
+  "scenarios": [
+    {"id": "pass", "package": "./internal/qualify/selftest", "test": "TestSelftestPass", "live": false,
+     "covers": ["selftest-covered"], "description": "passes within its bound",
+     "measurements": [{"name": "selftest_value", "unit": "ms", "max": 10, "bound": "self-test"}]},
+    {"id": "bound", "package": "./internal/qualify/selftest", "test": "TestSelftestBound", "live": false,
+     "covers": ["selftest-covered"], "description": "passes but exceeds the bound",
+     "measurements": [{"name": "selftest_value", "unit": "ms", "max": 10, "bound": "self-test"}]},
+    {"id": "skip", "package": "./internal/qualify/selftest", "test": "TestSelftestSkip", "live": false,
+     "covers": ["selftest-covered"], "description": "passes with a skipped subtest"},
+    {"id": "fail-lab", "package": "./internal/qualify/selftest", "test": "TestSelftestFailWithLab", "live": true,
+     "covers": ["selftest-uncovered"], "description": "fails with a lab running"},
+    {"id": "leak", "package": "./internal/qualify/selftest", "test": "TestSelftestLeak", "live": false,
+     "covers": ["selftest-covered"], "description": "passes but leaves a process and a file"},
+    {"id": "hang", "package": "./internal/qualify/selftest", "test": "TestSelftestHang", "live": true,
+     "covers": ["selftest-covered"], "description": "hangs past the package timeout"},
+    {"id": "missing", "package": "./internal/qualify/selftest", "test": "TestSelftestMissing", "live": false,
+     "covers": ["selftest-covered"], "description": "does not exist"},
+    {"id": "missing-measurement", "package": "./internal/qualify/selftest", "test": "TestSelftestPass", "live": false,
+     "covers": ["selftest-covered"], "description": "passes without a required measurement",
+     "measurements": [{"name": "never_recorded", "unit": "count", "max": 0, "bound": "self-test"}]},
+    {"id": "other-version", "package": "./internal/qualify/selftest", "test": "TestSelftestMissing", "live": false,
+     "versions": ["0.0"], "covers": ["selftest-covered"], "description": "applies to no real version"}
+  ],
+  "coverage": ["selftest-covered", "selftest-uncovered"],
+  "acceptance": [
+    {"id": "S1", "text": "every self-test scenario passes", "scenarios": ["pass", "bound", "skip", "fail-lab", "leak", "hang"],
+     "checks": ["verdicts", "identity", "cleanup"]}
+  ]
+}

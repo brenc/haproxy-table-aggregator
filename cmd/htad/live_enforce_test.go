@@ -34,11 +34,26 @@ type e2e struct {
 	t      *testing.T
 	l      *lab.Lab
 	a, b   *lab.Node
+	nodes  []*lab.Node // every node, a and b first
 	d      *daemon
 	errOut *syncBuffer
 	c      *lab.Client
 	stop   func()
 	cfg    string // the daemon's configuration file
+	// relays holds, by node name, the fault relay the daemon dials
+	// that node through (e2eOptions.relays), or is nil.
+	relays map[string]*lab.Relay
+}
+
+// e2eOptions varies the daemon side of startE2EFull.
+type e2eOptions struct {
+	// relays routes every outbound session through a lab.Relay per
+	// node, seeded from the run's seed, so a test can inject faults on
+	// a real TCP path.
+	relays bool
+	// extra is appended to the daemon's top-level configuration object,
+	// e.g. `"max_source_entries": 64` (no leading comma).
+	extra string
 }
 
 // startE2E starts the lab and the daemon.
@@ -51,6 +66,13 @@ func startE2E(t *testing.T, h hooks) *e2e {
 // the daemon.
 func startE2EWith(t *testing.T, h hooks, opts lab.Options) *e2e {
 	t.Helper()
+	return startE2EFull(t, h, opts, e2eOptions{})
+}
+
+// startE2EFull starts the lab with opts (its aggregator filled in) and
+// the daemon, as eo describes.
+func startE2EFull(t *testing.T, h hooks, opts lab.Options, eo e2eOptions) *e2e {
+	t.Helper()
 	var lc net.ListenConfig
 	ln, err := lc.Listen(context.Background(), "tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -60,14 +82,37 @@ func startE2EWith(t *testing.T, h hooks, opts lab.Options) *e2e {
 	_ = ln.Close()
 	opts.Aggregator = &lab.Aggregator{Name: "agg", Addr: closedAddr, Limit: limit}
 	l := labtest.Start(t, opts)
-	e := &e2e{t: t, l: l, a: l.Node("a"), b: l.Node("b"), errOut: &syncBuffer{}}
-	srcs := fmt.Sprintf(`{"name": "a", "address": %q}, {"name": "b", "address": %q}`, e.a.PeersAddr, e.b.PeersAddr)
+	e := &e2e{t: t, l: l, a: l.Node("a"), b: l.Node("b"), nodes: l.Nodes, errOut: &syncBuffer{}}
+	var srcs []string
+	for _, n := range l.Nodes {
+		addr := n.PeersAddr
+		if eo.relays {
+			if e.relays == nil {
+				e.relays = map[string]*lab.Relay{}
+			}
+			r, rerr := lab.StartRelay(n.PeersAddr, labtest.Seed(t)+uint64(len(e.relays)))
+			if rerr != nil {
+				t.Fatal(rerr)
+			}
+			t.Cleanup(func() {
+				if cerr := r.Close(); cerr != nil {
+					t.Errorf("close relay: %v", cerr)
+				}
+			})
+			e.relays[n.Name], addr = r, r.Addr()
+		}
+		srcs = append(srcs, fmt.Sprintf(`{"name": %q, "address": %q}`, n.Name, addr))
+	}
+	extra := ""
+	if eo.extra != "" {
+		extra = ", " + eo.extra
+	}
 	e.cfg = writeConfig(t, fmt.Sprintf(`{"local_peer": "agg", "insecure_plaintext_loopback_lab": true,
 		"sources": [%s], "tables": [{"name": %q, "period": "10s"}],
 		"outputs": [{"name": %q, "kind": "aggregate", "input": %q, "expire": "30s"},
 		            {"name": %q, "kind": "metadata", "expire": "2s"}],
-		"reconnect_min": "50ms", "reconnect_max": "500ms"}`,
-		srcs, lab.LabTable, lab.OutputTable, lab.LabTable, lab.MetaTable))
+		"reconnect_min": "50ms", "reconnect_max": "500ms"%s}`,
+		strings.Join(srcs, ", "), lab.LabTable, lab.OutputTable, lab.LabTable, lab.MetaTable, extra))
 	e.launch(h)
 	if e.c, err = lab.NewClient(nil); err != nil {
 		t.Fatal(err)
@@ -128,7 +173,7 @@ func (e *e2e) waitLeased() {
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		ok := e.d.pub.Stats().Leased
-		for _, n := range []*lab.Node{e.a, e.b} {
+		for _, n := range e.nodes {
 			p, err := e.c.Probe(context.Background(), n.ProbeAddr, "2001:db8:ffff::1")
 			ok = ok && err == nil && p.MetaVersion == output.SchemaVersion && p.LeaseLeft <= output.LeaseWindowMillis
 		}
@@ -581,6 +626,12 @@ func TestLiveLocalProtection(t *testing.T) {
 				}
 				time.Sleep(time.Millisecond)
 			}
+			labtest.Measure(t, labtest.Measurement{
+				Name: "revocation_after_shutdown", Value: labtest.MS(local.Sub(stopped)), Unit: "ms",
+				Bound: 100, Start: "the daemon's graceful shutdown returned",
+				End:          "first probe on node " + n.Name + " without a live lease marker",
+				ResolutionMS: 1,
+			})
 			revoked := p.MetaVersion == output.SchemaVersion && p.MetaGen == 0
 			if !revoked || local.Sub(stopped) > 100*time.Millisecond {
 				t.Errorf("node %s: %+v %v after shutdown; want the revocation marker at once", n.Name, p,
@@ -838,6 +889,17 @@ func TestLiveSlowDestination(t *testing.T) {
 	if bLocal.IsZero() || bLocal.Sub(stalled) > output.MaxLease+250*time.Millisecond {
 		t.Errorf("node b fell back to local %v after the stall started", bLocal.Sub(stalled))
 	}
+	labtest.Measure(t, labtest.Measurement{
+		Name: "stalled_destination_fallback", Value: labtest.MS(bLocal.Sub(stalled)), Unit: "ms",
+		Bound: labtest.MS(output.MaxLease + 250*time.Millisecond),
+		Start: "every write to node b held", End: "first probe on node b decided locally",
+		ResolutionMS: 20, Samples: probes,
+	})
+	labtest.Measure(t, labtest.Measurement{
+		Name: "healthy_destination_local_decisions", Value: float64(aLocal), Unit: "count", Bound: 0,
+		Start: "node b's stall began", End: "node b's stall ended (3.5 s)",
+		Note: "probes on node a, whose destination is healthy, decided locally", Samples: probes,
+	})
 	if p := p99(during); p > 250*time.Millisecond {
 		t.Errorf("node a propagation p99 %v during b's stall", p)
 	}

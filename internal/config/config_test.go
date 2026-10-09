@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -358,5 +359,17 @@ func TestTLS(t *testing.T) {
 		if err := cc.CheckTransport(); !errors.Is(err, config.ErrInvalid) {
 			t.Errorf("CheckTransport, %s: %v", name, err)
 		}
+	}
+}
+
+func TestDurationRoundTrip(t *testing.T) {
+	in := config.Duration(1500 * time.Millisecond)
+	b, err := json.Marshal(in)
+	if err != nil || string(b) != `"1.5s"` {
+		t.Fatalf("marshal: %s, %v", b, err)
+	}
+	var out config.Duration
+	if err := json.Unmarshal(b, &out); err != nil || out != in {
+		t.Fatalf("unmarshal: %v, %v", out, err)
 	}
 }

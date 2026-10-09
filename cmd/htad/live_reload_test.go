@@ -61,6 +61,7 @@ func startReloadE2E(t *testing.T, h hooks, opts lab.Options) *e2e {
 	opts.Aggregator = &lab.Aggregator{Name: "agg", Addr: addr, Limit: limit}
 	e.l = labtest.Start(t, opts)
 	e.a, e.b = e.l.Node("a"), e.l.Node("b")
+	e.nodes = []*lab.Node{e.a, e.b}
 	var err error
 	if e.c, err = lab.NewClient(nil); err != nil {
 		t.Fatal(err)
@@ -432,6 +433,7 @@ func (m *reloadMonitor) check(t *testing.T, log *applyLog) {
 		t.Error(v)
 	}
 	aggregateDecisions := 0
+	var latest time.Duration
 	for _, o := range m.obs {
 		if !o.p.Aggregate() {
 			continue
@@ -442,8 +444,22 @@ func (m *reloadMonitor) check(t *testing.T, log *applyLog) {
 			t.Errorf("node %s aggregate at %v with no lease before it: %+v", o.node, o.at, o.p)
 		} else if since := o.at.Sub(m.leases[i-1]); since > output.MaxLease {
 			t.Errorf("node %s aggregate %v after the last lease: %+v", o.node, since, o.p)
+		} else {
+			latest = max(latest, since)
 		}
 	}
+	labtest.Measure(t, labtest.Measurement{
+		Name: "double_count_violations", Value: float64(len(m.violations)), Unit: "count", Bound: 0,
+		Start: "monitor start", End: "monitor end",
+		Note:    "checks every 5 ms that each source contributes at most once per key and that no total exceeds the requests sent",
+		Samples: m.checks,
+	})
+	labtest.Measure(t, labtest.Measurement{
+		Name: "aggregate_decision_after_lease", Value: labtest.MS(latest), Unit: "ms", Bound: labtest.MS(output.MaxLease),
+		Start:        "the last lease the publisher certified before the decision",
+		End:          "the latest aggregate decision HAProxy made under it",
+		ResolutionMS: 20, Samples: aggregateDecisions,
+	})
 	// A pass reads its wall time W before it reads the roster, and the
 	// event log stamps a reply after the store applied it, so a lease
 	// whose values were evaluated once the source was synchronized can

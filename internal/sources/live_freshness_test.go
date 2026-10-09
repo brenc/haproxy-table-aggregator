@@ -283,7 +283,18 @@ func checkAuthorityEnds(t *testing.T, what string, ds []decision, last time.Time
 	}
 	t.Logf("%s: %d decisions; last aggregate one sent %s after the last publication; %d local decisions after %v",
 		what, len(ds), lastAgg, after, authorityBound)
+	labtest.MeasureAuthorityEnd(t, "authority_end_after_last_publication",
+		"the last publication HAProxy could receive ("+what+")", last, labDecisions(ds), authorityBound, probeEvery)
 	return end
+}
+
+// labDecisions converts probe decisions for labtest.AuthorityEnd.
+func labDecisions(ds []decision) []labtest.Decision {
+	out := make([]labtest.Decision, 0, len(ds))
+	for _, d := range ds {
+		out = append(out, labtest.Decision{Sent: d.sent, Aggregate: d.p.Aggregate()})
+	}
+	return out
 }
 
 // holdListener wraps the aggregator's listener so that a test can hold
@@ -685,6 +696,15 @@ func TestLiveFreshnessDelayedDelivery(t *testing.T) {
 				t.Logf("released %v after the hold and %v after the last renewal: %+v; %d decisions where the relative lifetime alone would have granted authority",
 					holdFor, released.Sub(last).Round(time.Millisecond), p, revived)
 			} else {
+				var before []decision
+				for _, d := range ds {
+					if d.sent.Before(released.Add(-50 * time.Millisecond)) {
+						before = append(before, d)
+					}
+				}
+				labtest.MeasureAuthorityEnd(t, "authority_end_behind_backlog",
+					"the hold of the aggregator's output began while it kept renewing", held, labDecisions(before),
+					authorityBound, probeEvery)
 				t.Logf("released after %v: authority back with the delivered values: %+v, %+v", holdFor, p, other)
 			}
 		})

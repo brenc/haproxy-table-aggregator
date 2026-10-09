@@ -1,0 +1,1112 @@
+{
+  "version": 1,
+  "seed": 16,
+  "race": false,
+  "packages": [
+    {
+      "path": "./cmd/htad",
+      "timeout": "15m"
+    },
+    {
+      "path": "./internal/sources",
+      "timeout": "10m"
+    },
+    {
+      "path": "./internal/lab",
+      "timeout": "5m"
+    },
+    {
+      "path": "./internal/snapshot",
+      "timeout": "5m"
+    },
+    {
+      "path": "./internal/publish",
+      "timeout": "5m"
+    },
+    {
+      "path": "./internal/aggregate",
+      "timeout": "5m"
+    },
+    {
+      "path": "./internal/qualify",
+      "timeout": "5m"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "fault-relay",
+      "package": "./cmd/htad",
+      "test": "TestLiveFaultRelay",
+      "live": true,
+      "covers": [
+        "four-node",
+        "two-node",
+        "relay-loss-of-progress",
+        "relay-half-open",
+        "relay-fragmentation",
+        "relay-delayed-delivery",
+        "counter-replay",
+        "interrupted-teach",
+        "resync-with-slow-destination",
+        "aggregator-restart",
+        "silent-source-failure",
+        "stalled-destination"
+      ],
+      "description": "complete daemon behind a local TCP fault relay: loss of progress, half-open connections both ways, fragmented and delayed full replay, late markers, an interrupted teach, and a resync while another destination is stalled (four nodes where several destinations matter)",
+      "subtests": [
+        "fragmented_delayed_replay",
+        "loss_of_progress",
+        "half-open,_HAProxy_side_reset",
+        "half-open,_daemon_side_reset",
+        "stalled_destination_during_a_resync",
+        "late_lease_markers",
+        "interrupted_teach"
+      ],
+      "measurements": [
+        {
+          "name": "authority_end_after_last_publication",
+          "unit": "ms",
+          "max": 2000,
+          "bound": "contract: authority expires locally within 2 s of publication stopping",
+          "count": 4
+        },
+        {
+          "name": "fallback_after_silent_failure",
+          "unit": "ms",
+          "max": 10000,
+          "bound": "contract: local fallback within 10 s of a silent source or network failure",
+          "count": 8
+        },
+        {
+          "name": "replay_total_excess",
+          "unit": "count",
+          "max": 0,
+          "bound": "invariant: no replay or reload counts a contribution twice",
+          "count": 7,
+          "min": 0
+        },
+        {
+          "name": "healthy_destination_local_decisions",
+          "unit": "count",
+          "max": 0,
+          "bound": "contract: a slow destination must not block healthy destinations",
+          "count": 2
+        },
+        {
+          "name": "authority_regained_after_resync",
+          "unit": "ms",
+          "max": 3000,
+          "bound": "regression guard: healthy destinations regain authority after a resync while another is stalled",
+          "count": 3
+        },
+        {
+          "name": "authority_regained_after_half_open",
+          "unit": "ms",
+          "max": 10000,
+          "bound": "regression guard: recovery after a half-open connection",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "process-kill-pause",
+      "package": "./cmd/htad",
+      "test": "TestLiveProcessKillPause",
+      "live": true,
+      "covers": [
+        "aggregator-kill",
+        "aggregator-pause",
+        "aggregator-restart",
+        "counter-replay",
+        "two-node"
+      ],
+      "description": "htad as a real process: SIGKILL (no revocation), restart with empty memory and full replay, SIGSTOP with sessions open, SIGCONT",
+      "measurements": [
+        {
+          "name": "authority_end_after_last_publication",
+          "unit": "ms",
+          "max": 2000,
+          "bound": "contract: authority expires locally within 2 s of publication stopping",
+          "count": 4
+        },
+        {
+          "name": "replay_rate_excess",
+          "unit": "count",
+          "max": 1,
+          "bound": "invariant: no replay or reload counts a contribution twice (published rate vs the nodes' own rates, read one after another)",
+          "count": 3,
+          "min": -1
+        },
+        {
+          "name": "authority_regained_after_resume",
+          "unit": "ms",
+          "max": 15000,
+          "bound": "regression guard: authority returns after a pause",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "capacity-fallback",
+      "package": "./cmd/htad",
+      "test": "TestLiveCapacityFallback",
+      "live": true,
+      "covers": [
+        "capacity-exhaustion",
+        "two-node"
+      ],
+      "description": "source capacity exhaustion: visible degradation and local fallback on every node",
+      "measurements": [
+        {
+          "name": "fallback_after_capacity_exhaustion",
+          "unit": "ms",
+          "max": 2000,
+          "bound": "contract: resource exhaustion invalidates authority (bounded like a stopped publication)",
+          "count": 2
+        }
+      ]
+    },
+    {
+      "id": "enforcement-decay",
+      "package": "./cmd/htad",
+      "test": "TestLiveEnforcement",
+      "live": true,
+      "covers": [
+        "idle-decay",
+        "two-node"
+      ],
+      "description": "combined rate crosses the limit on two nodes; decay alone lifts the aggregate denial; nothing counted back into the input"
+    },
+    {
+      "id": "local-protection",
+      "package": "./cmd/htad",
+      "test": "TestLiveLocalProtection",
+      "live": true,
+      "covers": [
+        "unready-roster-fallback",
+        "two-node"
+      ],
+      "description": "local limit before a global update, with the roster unready, and with the daemon gone",
+      "subtests": [
+        "before_a_global_update",
+        "roster_unready",
+        "daemon_gone"
+      ],
+      "measurements": [
+        {
+          "name": "revocation_after_shutdown",
+          "unit": "ms",
+          "max": 100,
+          "bound": "regression guard: a graceful stop revokes at once",
+          "count": 2
+        }
+      ]
+    },
+    {
+      "id": "slow-destination",
+      "package": "./cmd/htad",
+      "test": "TestLiveSlowDestination",
+      "live": true,
+      "covers": [
+        "stalled-destination",
+        "queue-exhaustion",
+        "two-node"
+      ],
+      "description": "one destination's writes held 3.5 s: it alone falls back, the healthy one keeps authority and latency",
+      "measurements": [
+        {
+          "name": "stalled_destination_fallback",
+          "unit": "ms",
+          "max": 2000,
+          "bound": "contract: authority expires locally within 2 s of publication stopping (measured from the stall start, which follows the last publication)",
+          "count": 1
+        },
+        {
+          "name": "healthy_destination_local_decisions",
+          "unit": "count",
+          "max": 0,
+          "bound": "contract: a slow destination must not block healthy destinations",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "restart-recovery",
+      "package": "./cmd/htad",
+      "test": "TestLiveRestartRecovery",
+      "live": true,
+      "covers": [
+        "aggregator-restart",
+        "counter-replay",
+        "two-node"
+      ],
+      "description": "daemon restarted with empty memory: full replay of 1000+ retained keys per node without 2x; no authority until every source synchronized",
+      "measurements": [
+        {
+          "name": "replay_total_excess",
+          "unit": "count",
+          "max": 0,
+          "bound": "invariant: no replay or reload counts a contribution twice",
+          "count": 1,
+          "min": 0
+        }
+      ]
+    },
+    {
+      "id": "restart-expiry",
+      "package": "./cmd/htad",
+      "test": "TestLiveRestartExpiry",
+      "live": true,
+      "covers": [
+        "entry-expiry",
+        "counter-replay"
+      ],
+      "description": "a teach after restart keeps the remaining lifetime; an expired key never reappears"
+    },
+    {
+      "id": "quiet-partition",
+      "package": "./cmd/htad",
+      "test": "TestLiveQuietAndPartition",
+      "live": true,
+      "covers": [
+        "silent-source-failure",
+        "idle-quiet-source",
+        "two-node"
+      ],
+      "description": "quiet sources stay ready across 3.5 periods; a silent partition falls back within 10 s",
+      "measurements": [
+        {
+          "name": "fallback_after_silent_failure",
+          "unit": "ms",
+          "max": 10000,
+          "bound": "contract: local fallback within 10 s of a silent source or network failure",
+          "count": 2
+        }
+      ]
+    },
+    {
+      "id": "cold-restart",
+      "package": "./cmd/htad",
+      "test": "TestLiveColdRestart",
+      "live": true,
+      "covers": [
+        "source-cold-restart"
+      ],
+      "description": "a source restarted empty: lost history reported, never called recovered; authority withheld for the loss window"
+    },
+    {
+      "id": "repeated-reconnects",
+      "package": "./cmd/htad",
+      "test": "TestLiveRepeatedReconnects",
+      "live": true,
+      "covers": [
+        "counter-replay"
+      ],
+      "description": "16 alternating disconnects under traffic: totals equal the responder after every cycle, bounded memory"
+    },
+    {
+      "id": "reload-continuity",
+      "package": "./cmd/htad",
+      "test": "TestLiveReloadContinuity",
+      "live": true,
+      "covers": [
+        "graceful-reload"
+      ],
+      "description": "single, repeated, and simultaneous master-worker reloads under traffic (phase 12 policy for tolerated reload-boundary understatements)",
+      "measurements": [
+        {
+          "name": "double_count_violations",
+          "unit": "count",
+          "max": 0,
+          "bound": "invariant: no replay or reload counts a contribution twice",
+          "count": 1,
+          "min": 0
+        },
+        {
+          "name": "aggregate_decision_after_lease",
+          "unit": "ms",
+          "max": 2000,
+          "bound": "contract: authority expires locally within 2 s of publication stopping",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "reload-shared-clock",
+      "package": "./cmd/htad",
+      "test": "TestLiveReloadSharedClock",
+      "live": true,
+      "covers": [
+        "graceful-reload"
+      ],
+      "description": "3.4 shm-stats-file reload: rate clock and continuity",
+      "measurements": [
+        {
+          "name": "double_count_violations",
+          "unit": "count",
+          "max": 0,
+          "bound": "invariant: no replay or reload counts a contribution twice",
+          "count": 1,
+          "min": 0
+        },
+        {
+          "name": "aggregate_decision_after_lease",
+          "unit": "ms",
+          "max": 2000,
+          "bound": "contract: authority expires locally within 2 s of publication stopping",
+          "count": 1
+        }
+      ],
+      "versions": [
+        "3.4"
+      ]
+    },
+    {
+      "id": "reload-side-peers",
+      "package": "./cmd/htad",
+      "test": "TestLiveReloadSidePeers",
+      "live": true,
+      "covers": [
+        "graceful-reload"
+      ],
+      "description": "reload with a second peers section (upstream U1): aggregator tables first keep continuity; side first is detected lost history",
+      "measurements": [
+        {
+          "name": "double_count_violations",
+          "unit": "count",
+          "max": 0,
+          "bound": "invariant: no replay or reload counts a contribution twice",
+          "count": 2,
+          "min": 0
+        },
+        {
+          "name": "aggregate_decision_after_lease",
+          "unit": "ms",
+          "max": 2000,
+          "bound": "contract: authority expires locally within 2 s of publication stopping",
+          "count": 2
+        }
+      ]
+    },
+    {
+      "id": "reload-old-worker",
+      "package": "./cmd/htad",
+      "test": "TestLiveReloadOldWorker",
+      "live": true,
+      "covers": [
+        "graceful-reload"
+      ],
+      "description": "old-worker traffic during a reload: accounting identity holds (U2 understatement, never a double count)",
+      "measurements": [
+        {
+          "name": "double_count_violations",
+          "unit": "count",
+          "max": 0,
+          "bound": "invariant: no replay or reload counts a contribution twice",
+          "count": 1,
+          "min": 0
+        },
+        {
+          "name": "aggregate_decision_after_lease",
+          "unit": "ms",
+          "max": 2000,
+          "bound": "contract: authority expires locally within 2 s of publication stopping",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "reload-slow-handover",
+      "package": "./cmd/htad",
+      "test": "TestLiveReloadSlowHandover",
+      "live": true,
+      "covers": [
+        "graceful-reload",
+        "interrupted-teach"
+      ],
+      "description": "handover held past HAProxy's resync timeout: detected lost history, no authority",
+      "measurements": [
+        {
+          "name": "double_count_violations",
+          "unit": "count",
+          "max": 0,
+          "bound": "invariant: no replay or reload counts a contribution twice",
+          "count": 1,
+          "min": 0
+        },
+        {
+          "name": "aggregate_decision_after_lease",
+          "unit": "ms",
+          "max": 2000,
+          "bound": "contract: authority expires locally within 2 s of publication stopping",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "reload-during-outage",
+      "package": "./cmd/htad",
+      "test": "TestLiveReloadDuringOutage",
+      "live": true,
+      "covers": [
+        "reload-with-aggregator-down",
+        "graceful-reload"
+      ],
+      "description": "both nodes reloaded while the daemon is down: no stale authority; the relaunched daemon rebuilds without 2x"
+    },
+    {
+      "id": "tls-rejection",
+      "package": "./cmd/htad",
+      "test": "TestLiveTLSRejection",
+      "live": true,
+      "covers": [
+        "tls-failures",
+        "four-node"
+      ],
+      "description": "four nodes: a source with another's certificate, an untrusted CA, an expired certificate; the good source stays ready, no authority is granted, replacement recovers"
+    },
+    {
+      "id": "tls-haproxy-rejects",
+      "package": "./cmd/htad",
+      "test": "TestLiveTLSHAProxyRejects",
+      "live": true,
+      "covers": [
+        "tls-failures"
+      ],
+      "description": "stock HAProxy refuses plaintext, missing, wrong-CA, wrong-name, and expired client certificates"
+    },
+    {
+      "id": "source-eviction",
+      "package": "./cmd/htad",
+      "test": "TestLiveSourceEviction",
+      "live": true,
+      "covers": [
+        "source-eviction"
+      ],
+      "description": "source LRU eviction and same-session recreation degrade the source until the lost estimate decays"
+    },
+    {
+      "id": "freshness-stop",
+      "package": "./internal/sources",
+      "test": "TestLiveFreshnessStop",
+      "live": true,
+      "covers": [
+        "aggregator-kill",
+        "aggregator-pause",
+        "decisions-through-haproxy"
+      ],
+      "description": "aggregator killed or paused (sessions frozen open): authority ends within 2 s of the last renewal",
+      "subtests": [
+        "killed",
+        "paused"
+      ],
+      "measurements": [
+        {
+          "name": "authority_end_after_last_publication",
+          "unit": "ms",
+          "max": 2000,
+          "bound": "contract: authority expires locally within 2 s of publication stopping",
+          "count": 2
+        }
+      ]
+    },
+    {
+      "id": "freshness-delayed",
+      "package": "./internal/sources",
+      "test": "TestLiveFreshnessDelayedDelivery",
+      "live": true,
+      "covers": [
+        "queued-replayed-readiness",
+        "relay-delayed-delivery"
+      ],
+      "description": "output held 2.8 s behind a stalled path: late markers grant nothing; a live marker cannot conceal a backlog",
+      "subtests": [
+        "publisher_stops_during_the_hold",
+        "publisher_keeps_publishing"
+      ],
+      "measurements": [
+        {
+          "name": "authority_end_after_last_publication",
+          "unit": "ms",
+          "max": 2000,
+          "bound": "contract: authority expires locally within 2 s of publication stopping",
+          "count": 1
+        },
+        {
+          "name": "authority_end_behind_backlog",
+          "unit": "ms",
+          "max": 2000,
+          "bound": "contract: authority expires locally within 2 s of publication stopping",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "freshness-reload",
+      "package": "./internal/sources",
+      "test": "TestLiveFreshnessReload",
+      "live": true,
+      "covers": [
+        "reload-with-aggregator-down",
+        "queued-replayed-readiness",
+        "graceful-reload"
+      ],
+      "description": "aggregator killed then the node reloaded (-sf and master-worker): the inherited marker keeps its deadline; no revival",
+      "subtests": [
+        "sf",
+        "master-worker"
+      ],
+      "measurements": [
+        {
+          "name": "authority_end_after_last_publication",
+          "unit": "ms",
+          "max": 2000,
+          "bound": "contract: authority expires locally within 2 s of publication stopping",
+          "count": 2
+        }
+      ]
+    },
+    {
+      "id": "freshness-reload-backlog",
+      "package": "./internal/sources",
+      "test": "TestLiveFreshnessReloadBacklog",
+      "live": true,
+      "covers": [
+        "queued-replayed-readiness",
+        "graceful-reload"
+      ],
+      "description": "reload while output is backlogged: authority ends within 2 s of the last delivered marker",
+      "measurements": [
+        {
+          "name": "authority_end_after_last_publication",
+          "unit": "ms",
+          "max": 2000,
+          "bound": "contract: authority expires locally within 2 s of publication stopping",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "freshness-reload-overwrite",
+      "package": "./internal/sources",
+      "test": "TestLiveFreshnessReloadOverwrite",
+      "live": true,
+      "covers": [
+        "graceful-reload",
+        "queued-replayed-readiness"
+      ],
+      "description": "an old worker's late teach overwrites newer values: never certified by another session's marker",
+      "subtests": [
+        "sf",
+        "master-worker"
+      ]
+    },
+    {
+      "id": "freshness-lease",
+      "package": "./internal/sources",
+      "test": "TestLiveFreshnessLease",
+      "live": true,
+      "covers": [
+        "missing-metadata",
+        "decisions-through-haproxy"
+      ],
+      "description": "missing metadata and unpublished keys are local; requests do not renew the lease",
+      "measurements": [
+        {
+          "name": "authority_end_after_last_publication",
+          "unit": "ms",
+          "max": 2000,
+          "bound": "contract: authority expires locally within 2 s of publication stopping",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "freshness-expired-key",
+      "package": "./internal/sources",
+      "test": "TestLiveFreshnessExpiredKey",
+      "live": true,
+      "covers": [
+        "entry-expiry"
+      ],
+      "description": "a key HAProxy expired is local under a live lease; the refresh keeps unchanged keys present"
+    },
+    {
+      "id": "freshness-generation",
+      "package": "./internal/sources",
+      "test": "TestLiveFreshnessGeneration",
+      "live": true,
+      "covers": [
+        "counter-replay"
+      ],
+      "description": "entries left by an earlier session are never certified by a new incarnation's marker"
+    },
+    {
+      "id": "counter-totals",
+      "package": "./internal/sources",
+      "test": "TestLiveCounterTotals",
+      "live": true,
+      "covers": [
+        "counter-replay",
+        "entry-expiry",
+        "two-node"
+      ],
+      "description": "two-node totals against the responder and oracle: replacement, reconnect replay, 32-bit wrap, expiry"
+    },
+    {
+      "id": "live-rates",
+      "package": "./internal/sources",
+      "test": "TestLiveRates",
+      "live": true,
+      "covers": [
+        "offset-windows",
+        "idle-decay",
+        "entry-expiry",
+        "two-node"
+      ],
+      "description": "per-source native rates at offset windows, summed at common times; idle decay to 0; expiry without resurrection",
+      "subtests": [
+        "10s",
+        "1m0s"
+      ]
+    },
+    {
+      "id": "output-backlog",
+      "package": "./internal/sources",
+      "test": "TestOutputBacklog",
+      "live": false,
+      "covers": [
+        "queue-exhaustion"
+      ],
+      "description": "a source that stops reading: output deferred at the soft backlog, input still read, latest values delivered after"
+    },
+    {
+      "id": "stalled-event-queue",
+      "package": "./internal/sources",
+      "test": "TestStalledQueueFreesSlot",
+      "live": false,
+      "covers": [
+        "queue-exhaustion"
+      ],
+      "description": "a stalled event consumer: the failed session's slot frees within the lifecycle wait"
+    },
+    {
+      "id": "recovery-manager",
+      "package": "./internal/sources",
+      "test": "TestRecoveryThroughManager",
+      "live": false,
+      "covers": [
+        "interrupted-teach",
+        "counter-replay"
+      ],
+      "description": "real sessions: lost ACK, interrupted teach, duplicate connections; one contribution per source"
+    },
+    {
+      "id": "tls-inbound",
+      "package": "./internal/sources",
+      "test": "TestTLSInbound",
+      "live": false,
+      "covers": [
+        "tls-failures"
+      ],
+      "description": "daemon-side inbound TLS refusals"
+    },
+    {
+      "id": "tls-outbound",
+      "package": "./internal/sources",
+      "test": "TestTLSOutbound",
+      "live": false,
+      "covers": [
+        "tls-failures"
+      ],
+      "description": "daemon-side outbound TLS refusals"
+    },
+    {
+      "id": "lab-closestopsnodes",
+      "package": "./internal/lab",
+      "test": "TestCloseStopsNodes",
+      "live": false,
+      "covers": [
+        "cleanup-on-failure"
+      ],
+      "description": "lab teardown on success, mid-test failure, and harness death"
+    },
+    {
+      "id": "lab-cleanupaftermidtestfailure",
+      "package": "./internal/lab",
+      "test": "TestCleanupAfterMidTestFailure",
+      "live": false,
+      "covers": [
+        "cleanup-on-failure"
+      ],
+      "description": "lab teardown on success, mid-test failure, and harness death"
+    },
+    {
+      "id": "lab-customclosestops",
+      "package": "./internal/lab",
+      "test": "TestCustomCloseStops",
+      "live": false,
+      "covers": [
+        "cleanup-on-failure"
+      ],
+      "description": "lab teardown on success, mid-test failure, and harness death"
+    },
+    {
+      "id": "relay-forwardsbothways",
+      "package": "./internal/lab",
+      "test": "TestRelayForwardsBothWays",
+      "live": false,
+      "covers": [
+        "fault-relay-unit"
+      ],
+      "description": "the local TCP fault relay itself"
+    },
+    {
+      "id": "relay-holddropdelay",
+      "package": "./internal/lab",
+      "test": "TestRelayHoldDropDelay",
+      "live": false,
+      "covers": [
+        "fault-relay-unit"
+      ],
+      "description": "the local TCP fault relay itself"
+    },
+    {
+      "id": "relay-fragments",
+      "package": "./internal/lab",
+      "test": "TestRelayFragments",
+      "live": false,
+      "covers": [
+        "fault-relay-unit"
+      ],
+      "description": "the local TCP fault relay itself"
+    },
+    {
+      "id": "relay-abandonandreset",
+      "package": "./internal/lab",
+      "test": "TestRelayAbandonAndReset",
+      "live": false,
+      "covers": [
+        "fault-relay-unit"
+      ],
+      "description": "the local TCP fault relay itself"
+    },
+    {
+      "id": "relay-cutandrefuse",
+      "package": "./internal/lab",
+      "test": "TestRelayCutAndRefuse",
+      "live": false,
+      "covers": [
+        "fault-relay-unit"
+      ],
+      "description": "the local TCP fault relay itself"
+    },
+    {
+      "id": "relay-closeendslinks",
+      "package": "./internal/lab",
+      "test": "TestRelayCloseEndsLinks",
+      "live": false,
+      "covers": [
+        "fault-relay-unit"
+      ],
+      "description": "the local TCP fault relay itself"
+    },
+    {
+      "id": "snapshot-restartrecovers",
+      "package": "./internal/snapshot",
+      "test": "TestRestartRecovers",
+      "live": false,
+      "covers": [
+        "counter-replay",
+        "aggregator-restart"
+      ],
+      "description": "snapshot store unit scenario"
+    },
+    {
+      "id": "snapshot-replaynearexpiry",
+      "package": "./internal/snapshot",
+      "test": "TestReplayNearExpiry",
+      "live": false,
+      "covers": [
+        "entry-expiry",
+        "counter-replay"
+      ],
+      "description": "snapshot store unit scenario"
+    },
+    {
+      "id": "snapshot-lostackreplay",
+      "package": "./internal/snapshot",
+      "test": "TestLostAckReplay",
+      "live": false,
+      "covers": [
+        "counter-replay"
+      ],
+      "description": "snapshot store unit scenario"
+    },
+    {
+      "id": "snapshot-partialandabortedteachesbounded",
+      "package": "./internal/snapshot",
+      "test": "TestPartialAndAbortedTeachesBounded",
+      "live": false,
+      "covers": [
+        "interrupted-teach"
+      ],
+      "description": "snapshot store unit scenario"
+    },
+    {
+      "id": "snapshot-capacityreconnect",
+      "package": "./internal/snapshot",
+      "test": "TestCapacityReconnect",
+      "live": false,
+      "covers": [
+        "capacity-exhaustion"
+      ],
+      "description": "snapshot store unit scenario"
+    },
+    {
+      "id": "publish-sourcecapacityrevokes",
+      "package": "./internal/publish",
+      "test": "TestSourceCapacityRevokes",
+      "live": false,
+      "covers": [
+        "capacity-exhaustion"
+      ],
+      "description": "publisher unit scenario"
+    },
+    {
+      "id": "publish-outputcapacitywithholdsauthority",
+      "package": "./internal/publish",
+      "test": "TestOutputCapacityWithholdsAuthority",
+      "live": false,
+      "covers": [
+        "capacity-exhaustion"
+      ],
+      "description": "publisher unit scenario"
+    },
+    {
+      "id": "publish-healthrevokes",
+      "package": "./internal/publish",
+      "test": "TestHealthRevokes",
+      "live": false,
+      "covers": [
+        "silent-source-failure"
+      ],
+      "description": "publisher unit scenario"
+    },
+    {
+      "id": "publish-losthistoryrevokes",
+      "package": "./internal/publish",
+      "test": "TestLostHistoryRevokes",
+      "live": false,
+      "covers": [
+        "source-cold-restart"
+      ],
+      "description": "publisher unit scenario"
+    },
+    {
+      "id": "aggregate-rateoffsetwindows",
+      "package": "./internal/aggregate",
+      "test": "TestRateOffsetWindows",
+      "live": false,
+      "covers": [
+        "offset-windows"
+      ],
+      "description": "rate evaluation unit scenario"
+    },
+    {
+      "id": "aggregate-ratedecay",
+      "package": "./internal/aggregate",
+      "test": "TestRateDecay",
+      "live": false,
+      "covers": [
+        "idle-decay"
+      ],
+      "description": "rate evaluation unit scenario"
+    },
+    {
+      "id": "runner-selftest",
+      "package": "./internal/qualify",
+      "test": "TestRunnerSelfTest",
+      "live": false,
+      "covers": [
+        "runner-verdicts",
+        "cleanup-on-failure"
+      ],
+      "description": "the runner itself, on deliberately broken tests against real HAProxy: a failure with a lab, a skipped subtest, a timeout, a bound exceeded, missing tests and measurements, an uncovered tag, and a leftover process and file all fail the run, and the leftovers are removed"
+    },
+    {
+      "id": "runner-violations",
+      "package": "./internal/qualify",
+      "test": "TestViolations",
+      "live": false,
+      "covers": [
+        "runner-verdicts"
+      ],
+      "description": "synthetic traces: skips, timeouts, kills, missing tests, subtests, labs, and measurements, and bounds exceeded are violations"
+    },
+    {
+      "id": "runner-package-violations",
+      "package": "./internal/qualify",
+      "test": "TestPackageLevelViolations",
+      "live": false,
+      "covers": [
+        "runner-verdicts"
+      ],
+      "description": "package timeouts, build failures, and leftovers are violations"
+    },
+    {
+      "id": "runner-filtered",
+      "package": "./internal/qualify",
+      "test": "TestFilteredAndInapplicable",
+      "live": false,
+      "covers": [
+        "runner-verdicts"
+      ],
+      "description": "a filtered run is incomplete and fails; an inapplicable scenario covers nothing"
+    },
+    {
+      "id": "runner-manifest",
+      "package": "./internal/qualify",
+      "test": "TestDefaultManifest",
+      "live": false,
+      "covers": [
+        "runner-verdicts"
+      ],
+      "description": "every manifest scenario names an existing test"
+    }
+  ],
+  "coverage": [
+    "two-node",
+    "four-node",
+    "relay-loss-of-progress",
+    "relay-half-open",
+    "relay-fragmentation",
+    "relay-delayed-delivery",
+    "counter-replay",
+    "offset-windows",
+    "idle-decay",
+    "entry-expiry",
+    "aggregator-kill",
+    "aggregator-pause",
+    "aggregator-restart",
+    "source-cold-restart",
+    "graceful-reload",
+    "interrupted-teach",
+    "tls-failures",
+    "queue-exhaustion",
+    "capacity-exhaustion",
+    "reload-with-aggregator-down",
+    "resync-with-slow-destination",
+    "silent-source-failure",
+    "stalled-destination",
+    "queued-replayed-readiness",
+    "decisions-through-haproxy",
+    "cleanup-on-failure",
+    "runner-verdicts"
+  ],
+  "acceptance": [
+    {
+      "id": "A1",
+      "text": "The runner exits nonzero on a violated invariant, timing bound, or missing required scenario; timeouts and skips cannot become passes.",
+      "scenarios": [
+        "runner-selftest",
+        "runner-violations",
+        "runner-package-violations",
+        "runner-filtered",
+        "runner-manifest"
+      ],
+      "checks": [
+        "verdicts"
+      ]
+    },
+    {
+      "id": "A2",
+      "text": "Publication stop invalidates authority within 2 seconds, including the queued/replayed readiness and reload scenarios from phase 06.",
+      "scenarios": [
+        "freshness-stop",
+        "freshness-delayed",
+        "freshness-reload",
+        "freshness-reload-backlog",
+        "freshness-lease",
+        "process-kill-pause",
+        "fault-relay",
+        "reload-continuity",
+        "reload-side-peers",
+        "reload-old-worker",
+        "reload-slow-handover",
+        "reload-shared-clock"
+      ]
+    },
+    {
+      "id": "A3",
+      "text": "Silent source failure causes fallback within 10 seconds.",
+      "scenarios": [
+        "quiet-partition",
+        "fault-relay",
+        "publish-healthrevokes"
+      ]
+    },
+    {
+      "id": "A4",
+      "text": "No replay/reload scenario doubles inherited contributions.",
+      "scenarios": [
+        "restart-recovery",
+        "repeated-reconnects",
+        "counter-totals",
+        "process-kill-pause",
+        "fault-relay",
+        "reload-continuity",
+        "reload-side-peers",
+        "reload-old-worker",
+        "reload-slow-handover",
+        "reload-during-outage",
+        "freshness-reload-overwrite",
+        "freshness-generation",
+        "restart-expiry",
+        "recovery-manager",
+        "snapshot-restartrecovers",
+        "snapshot-lostackreplay"
+      ]
+    },
+    {
+      "id": "A5",
+      "text": "Live-but-backlogged sessions cannot keep stale output authoritative.",
+      "scenarios": [
+        "freshness-delayed",
+        "freshness-reload-backlog",
+        "slow-destination",
+        "fault-relay",
+        "output-backlog"
+      ]
+    },
+    {
+      "id": "A6",
+      "text": "Healthy destinations continue when one destination stalls.",
+      "scenarios": [
+        "slow-destination",
+        "fault-relay"
+      ]
+    },
+    {
+      "id": "A7",
+      "text": "Runs include exact binary hashes, configuration, seed, and request counts.",
+      "scenarios": [],
+      "checks": [
+        "identity"
+      ]
+    },
+    {
+      "id": "A8",
+      "text": "Owned test processes and files are cleaned up on success and failure.",
+      "scenarios": [
+        "lab-closestopsnodes",
+        "lab-cleanupaftermidtestfailure",
+        "lab-customclosestops",
+        "runner-selftest"
+      ],
+      "checks": [
+        "cleanup"
+      ]
+    }
+  ]
+}

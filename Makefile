@@ -21,7 +21,8 @@ HAPROXY_BIN ?= artifacts/haproxy/3.4.6/haproxy
 LAB_RECORD_DIR = $(CURDIR)/artifacts/lab-runs
 
 .PHONY: check fmt fmt-check lint test test-race fuzz-smoke vuln tidy-check \
-	tools-update haproxy lab lab-smoke lab-test peerwire-captures
+	tools-update haproxy lab lab-smoke lab-test peerwire-captures qualify \
+	qualify-pinned
 
 check: fmt-check tidy-check lint test-race vuln
 
@@ -101,6 +102,25 @@ lab-test:
 		HTA_HAPROXY_VERSION=$$v HTA_LAB_RECORD_DIR=$(LAB_RECORD_DIR) \
 		$(GO) test -race -count=1 -timeout 15m -v ./internal/... ./cmd/...; \
 	done
+
+# Failure qualification (docs/plans/16-failure-qualification.md): runs the
+# manifest's scenarios (internal/qualify/manifest.json) against one stock
+# HAProxy, HTA_HAPROXY (absolute path; required, as for the lab tests), and
+# writes report.json and summary.txt to a new directory under
+# artifacts/qualify. Exits nonzero on any violation.
+qualify:
+	HTA_HAPROXY="$(HTA_HAPROXY)" $(GO) run ./cmd/htaqualify -go $(GO) \
+		-out $(CURDIR)/artifacts/qualify
+
+# Runs the qualification against each pinned build in turn, and fails if
+# any of them fails.
+qualify-pinned:
+	@rc=0; for v in $(HAPROXY_VERSIONS); do \
+		echo "qualify haproxy $$v"; \
+		HTA_HAPROXY=$(CURDIR)/artifacts/haproxy/$$v/haproxy \
+		$(GO) run ./cmd/htaqualify -go $(GO) \
+			-out $(CURDIR)/artifacts/qualify || rc=1; \
+	done; exit $$rc
 
 # Regenerates the committed peers-protocol capture fixtures (framing in
 # internal/peerwire, table messages in internal/peermsg) from each pinned

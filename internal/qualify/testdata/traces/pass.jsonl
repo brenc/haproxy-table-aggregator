@@ -1,0 +1,8 @@
+{"Action":"start","Package":"example/p"}
+{"Action":"run","Package":"example/p","Test":"TestA"}
+{"Action":"output","Package":"example/p","Test":"TestA","Output":"=== RUN   TestA\n"}
+{"Action":"run","Package":"example/p","Test":"TestA/sub"}
+{"Action":"output","Package":"example/p","Test":"TestA/sub","Output":"=== RUN   TestA/sub\n"}
+{"Action":"pass","Package":"example/p","Test":"TestA/sub","Elapsed":0.1}
+{"Action":"pass","Package":"example/p","Test":"TestA","Elapsed":0.2}
+{"Action":"pass","Package":"example/p","Elapsed":0.3}

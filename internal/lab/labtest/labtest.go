@@ -53,12 +53,15 @@ func Start(tb testing.TB, opts lab.Options) *lab.Lab {
 	if err != nil {
 		tb.Fatalf("start lab: %v", err)
 	}
+	recorded := func() {}
 	tb.Cleanup(func() {
 		if err := l.Close(); err != nil {
 			tb.Errorf("close lab: %v", err)
 		}
+		recorded()
 	})
 	checkRecord(tb, l.Record)
+	recorded = recordLab(tb, l.Dir, l.Record, l.Nodes, l.Traffic)
 	return l
 }
 
@@ -75,12 +78,15 @@ func StartCustom(tb testing.TB, opts lab.CustomOptions) *lab.Custom {
 	if err != nil {
 		tb.Fatalf("start custom haproxy: %v", err)
 	}
+	recorded := func() {}
 	tb.Cleanup(func() {
 		if err := c.Close(); err != nil {
 			tb.Errorf("close custom haproxy: %v", err)
 		}
+		recorded()
 	})
 	checkRecord(tb, c.Record)
+	recorded = recordLab(tb, c.Dir, c.Record, []*lab.Node{c.Node}, nil)
 	return c
 }
 

@@ -2,6 +2,7 @@ package sources_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -23,7 +24,7 @@ func liveOutputConfig(t *testing.T, period time.Duration, srcs ...config.FileSou
 	t.Helper()
 	d := func(v time.Duration) *config.Duration { c := config.Duration(v); return &c }
 	expire := d(lab.ExpiryFactor * period)
-	cfg, err := config.File{
+	file := config.File{
 		LocalPeer:                    aggPeer,
 		InsecurePlaintextLoopbackLab: true,
 		Listen:                       "127.0.0.1:0",
@@ -36,7 +37,11 @@ func liveOutputConfig(t *testing.T, period time.Duration, srcs ...config.FileSou
 		IdleTimeout:  d(config.MinIdleTimeout),
 		ReconnectMin: d(50 * time.Millisecond),
 		ReconnectMax: d(time.Second),
-	}.Validate()
+	}
+	if doc, err := json.Marshal(file); err == nil {
+		labtest.RecordConfig(t, "htad.json", doc)
+	}
+	cfg, err := file.Validate()
 	if err != nil {
 		t.Fatal(err)
 	}
