@@ -486,48 +486,208 @@ func TestOutputRefresh(t *testing.T) {
 	}
 }
 
-// TestOutputRetire checks that retiring a key makes the session switch
-// to a new generation and re-send the remaining output under it before the
-// next marker, never sending the retired key again.
-func TestOutputRetire(t *testing.T) {
-	store := newStore(t)
-	k1, k2 := mustKey(t, "2001:db8:1::"), mustKey(t, "2001:db8:2::")
-	for _, k := range []peermsg.Key{k1, k2} {
-		if err := store.Set("t_out", k, output.AggregateValues(5)); err != nil {
+// retireFixture is a session taught k1 and k2 at rate 5 under generation
+// g, with a live lease marker after them.
+type retireFixture struct {
+	m      *sources.Manager
+	store  *output.Store
+	f      *fakePeer
+	in     *peermsg.Inbound
+	g      uint32
+	k1, k2 peermsg.Key
+}
+
+func newRetireFixture(t *testing.T) *retireFixture {
+	t.Helper()
+	x := &retireFixture{store: newStore(t), in: peermsg.NewInbound(8)}
+	x.k1, x.k2 = mustKey(t, "2001:db8:1::"), mustKey(t, "2001:db8:2::")
+	for _, k := range []peermsg.Key{x.k1, x.k2} {
+		if err := x.store.Set("t_out", k, output.AggregateValues(5)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	m, _, addr := outputManager(t, store)
-	f := connectFake(t, addr, "a")
+	var addr string
+	x.m, _, addr = outputManager(t, x.store)
+	x.f = connectFake(t, addr, "a")
+	x.f.established()
+	x.lease(t)
+	x.g = status(t, x.m, "a").Stats.Generation
+	x.f.define(2, aggDef)
+	x.f.define(3, metaDef)
+	want := []string{
+		"def t_out/1", fmt.Sprintf("upd t_out 1 2001:db8:1:: [2 5 %d 0]", x.g),
+		fmt.Sprintf("upd t_out 2 2001:db8:2:: [2 5 %d 0]", x.g), "def t_meta/2", fmt.Sprintf("mark t_meta 1 %d", x.g),
+	}
+	if got := x.read(t); !slices.Equal(got, want) {
+		t.Fatalf("teach sent %q, want %q", got, want)
+	}
+	return x
+}
+
+func (x *retireFixture) lease(t *testing.T) {
+	t.Helper()
+	if err := x.m.SetLease(time.Now().Add(output.MaxLeaseLength)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// read returns what the daemon sends up to and including the next marker.
+func (x *retireFixture) read(t *testing.T) []string {
+	t.Helper()
+	return summarize(t, readDaemon(x.f, x.in, func(m daemonMsg) bool {
+		u, ok := m.msg.(peermsg.UpdateMessage)
+		return ok && u.Table == "t_meta"
+	}))
+}
+
+// TestOutputRetire checks what retiring a key costs a session. Retiring a
+// key whose zero rate the session has sent (the publisher's ordinary
+// retirement) sends nothing and keeps the generation: HAProxy's copy is a
+// certified zero, which decides as a missing key, and a later publication
+// of the key is certified under the same generation. Withdrawing a key
+// whose rate is not 0 makes the session switch to a new generation and
+// re-send the remaining output under it before the next marker, never
+// sending the withdrawn key again, so no later marker certifies the copy.
+func TestOutputRetire(t *testing.T) {
+	t.Run("zero sent", func(t *testing.T) {
+		x := newRetireFixture(t)
+		if err := x.store.Set("t_out", x.k2, output.AggregateValues(0)); err != nil {
+			t.Fatal(err)
+		}
+		x.lease(t)
+		want := []string{
+			"def t_out/1", fmt.Sprintf("upd t_out 3 2001:db8:2:: [2 0 %d 0]", x.g), "def t_meta/2",
+			fmt.Sprintf("mark t_meta 2 %d", x.g),
+		}
+		if got := x.read(t); !slices.Equal(got, want) {
+			t.Fatalf("zero sent %q, want %q", got, want)
+		}
+		if err := x.m.Retire("t_out", x.k2); err != nil {
+			t.Fatal(err)
+		}
+		// Only the next lease follows: no re-send, same generation.
+		x.lease(t)
+		want = []string{fmt.Sprintf("mark t_meta 3 %d", x.g)}
+		if got := x.read(t); !slices.Equal(got, want) {
+			t.Fatalf("after Retire sent %q, want %q", got, want)
+		}
+		if st := status(t, x.m, "a").Stats; st.Generation != x.g || st.Rotations != 0 {
+			t.Fatalf("after Retire: generation %d -> %d, %d rotations", x.g, st.Generation, st.Rotations)
+		}
+		// Published again, the key is sent and certified as before.
+		if err := x.store.Set("t_out", x.k2, output.AggregateValues(7)); err != nil {
+			t.Fatal(err)
+		}
+		x.lease(t)
+		want = []string{
+			"def t_out/1", fmt.Sprintf("upd t_out 4 2001:db8:2:: [2 7 %d 0]", x.g), "def t_meta/2",
+			fmt.Sprintf("mark t_meta 4 %d", x.g),
+		}
+		if got := x.read(t); !slices.Equal(got, want) {
+			t.Fatalf("republished %q, want %q", got, want)
+		}
+	})
+	t.Run("withdrawn", func(t *testing.T) {
+		x := newRetireFixture(t)
+		if err := x.m.Retire("t_out", x.k2); err != nil {
+			t.Fatal(err)
+		}
+		got := x.read(t)
+		st := status(t, x.m, "a").Stats
+		g2 := st.Generation
+		want := []string{
+			"def t_out/1", fmt.Sprintf("upd t_out 3 2001:db8:1:: [2 5 %d 0]", g2), "def t_meta/2",
+			fmt.Sprintf("mark t_meta 2 %d", g2),
+		}
+		if g2 == x.g || st.Rotations != 1 || !slices.Equal(got, want) {
+			t.Fatalf("after Retire (generation %d -> %d, %d rotations) sent %q, want %q", x.g, g2, st.Rotations, got,
+				want)
+		}
+	})
+}
+
+// TestOutputRetireUnsent checks a stalled session that has not read a
+// key's zero when the publisher retires it: its source may still hold the
+// key's earlier, non-zero rate under the session's generation, so the
+// session rotates its generation before its next marker, as for a
+// withdrawal, and never sends the key again.
+func TestOutputRetireUnsent(t *testing.T) {
+	store := newStore(t)
+	k := mustKey(t, "2001:db8:ffff::")
+	if err := store.Set("t_out", k, output.AggregateValues(5000)); err != nil {
+		t.Fatal(err)
+	}
+	cfg := fastConfig(config.Source{Name: "a"})
+	cfg.Outputs = outCfg
+	cfg.IdleTimeout = 30 * time.Second
+	ln := smallBuffers{listen(t)}
+	m, _ := startManager(t, sources.Options{Config: cfg, Listener: ln, Output: store, OutputRefresh: -1})
+	f := connectFake(t, ln.Addr().String(), "a")
+	if tc, ok := f.conn.(*net.TCPConn); ok {
+		_ = tc.SetReadBuffer(4096)
+	}
 	f.established()
 	in := peermsg.NewInbound(8)
 	isMeta := func(m daemonMsg) bool { u, ok := m.msg.(peermsg.UpdateMessage); return ok && u.Table == "t_meta" }
 	if err := m.SetLease(time.Now().Add(output.MaxLeaseLength)); err != nil {
 		t.Fatal(err)
 	}
-	g := status(t, m, "a").Stats.Generation
 	f.define(2, aggDef)
 	f.define(3, metaDef)
-	got := summarize(t, readDaemon(f, in, isMeta))
-	want := []string{
-		"def t_out/1", fmt.Sprintf("upd t_out 1 2001:db8:1:: [2 5 %d 0]", g),
-		fmt.Sprintf("upd t_out 2 2001:db8:2:: [2 5 %d 0]", g), "def t_meta/2", fmt.Sprintf("mark t_meta 1 %d", g),
+	readDaemon(f, in, isMeta)
+	g := status(t, m, "a").Stats.Generation
+	// The source stops reading until the session defers its output.
+	for round := uint32(1); status(t, m, "a").Stats.OutDeferred == 0; round++ {
+		if round > 50 {
+			t.Fatal("no output deferred")
+		}
+		for i := range 2000 {
+			if err := store.Set("t_out", mustKey(t, fmt.Sprintf("2001:db8:%x::", i+1)), output.AggregateValues(round)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("teach sent %q, want %q", got, want)
-	}
-	if err := m.Retire("t_out", k2); err != nil {
+	// Behind the stall, k decays to 0 and retires.
+	if err := store.Set("t_out", k, output.AggregateValues(0)); err != nil {
 		t.Fatal(err)
 	}
-	got = summarize(t, readDaemon(f, in, isMeta))
-	st := status(t, m, "a").Stats
-	g2 := st.Generation
-	want = []string{
-		"def t_out/1", fmt.Sprintf("upd t_out 3 2001:db8:1:: [2 5 %d 0]", g2), "def t_meta/2",
-		fmt.Sprintf("mark t_meta 2 %d", g2),
+	if err := m.Retire("t_out", k); err != nil {
+		t.Fatal(err)
 	}
-	if g2 == g || st.Rotations != 1 || !slices.Equal(got, want) {
-		t.Fatalf("after Retire (generation %d -> %d, %d rotations) sent %q, want %q", g, g2, st.Rotations, got, want)
+	renewing, renewed := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(renewed)
+		for {
+			select {
+			case <-renewing:
+				return
+			case <-time.After(200 * time.Millisecond):
+				_ = m.SetLease(time.Now().Add(output.MaxLeaseLength))
+			}
+		}
+	}()
+	defer func() { close(renewing); <-renewed }()
+	var g2 uint32
+	sentK := false
+	readDaemon(f, in, func(dm daemonMsg) bool {
+		u, ok := dm.msg.(peermsg.UpdateMessage)
+		if !ok {
+			return false
+		}
+		a := u.Update.Values[0].Array
+		if u.Table == "t_out" && u.Update.Key == k && a[output.SlotGeneration] != g {
+			sentK = true
+		}
+		if u.Table == "t_meta" && a[output.SlotGeneration] != g && a[output.SlotGeneration] != 0 {
+			g2 = a[output.SlotGeneration]
+			return true
+		}
+		return false
+	})
+	if st := status(t, m, "a").Stats; st.Rotations != 1 || st.Generation != g2 || sentK {
+		t.Fatalf("after the stall: generation %d -> %d (marker %d), %d rotations, retired key re-sent %v", g,
+			st.Generation, g2, st.Rotations, sentK)
 	}
 }
 
@@ -777,13 +937,14 @@ func waitStat(t *testing.T, m *sources.Manager, what string, pred func(peersessi
 	}
 }
 
-// TestOutputRetireBatch checks that retiring many keys as one batch costs
-// a session one generation rotation and one re-send, whatever the batch
-// size.
+// TestOutputRetireBatch checks that retiring many keys as one batch
+// costs a session nothing when it has sent their zeros, and one
+// generation rotation and one re-send, whatever the batch size, when the
+// batch withdraws rates that are not 0.
 func TestOutputRetireBatch(t *testing.T) {
 	store := newStore(t)
 	var ks []peermsg.Key
-	for i := 1; i <= 50; i++ {
+	for i := 1; i <= 100; i++ {
 		k := mustKey(t, fmt.Sprintf("2001:db8:%x::", i))
 		ks = append(ks, k)
 		if err := store.Set("t_out", k, output.AggregateValues(5)); err != nil {
@@ -795,25 +956,53 @@ func TestOutputRetireBatch(t *testing.T) {
 	f.established()
 	in := peermsg.NewInbound(8)
 	isMeta := func(m daemonMsg) bool { u, ok := m.msg.(peermsg.UpdateMessage); return ok && u.Table == "t_meta" }
-	if err := m.SetLease(time.Now().Add(output.MaxLeaseLength)); err != nil {
-		t.Fatal(err)
+	lease := func() {
+		if err := m.SetLease(time.Now().Add(output.MaxLeaseLength)); err != nil {
+			t.Fatal(err)
+		}
 	}
+	lease()
 	f.define(2, aggDef)
 	f.define(3, metaDef)
 	readDaemon(f, in, isMeta)
-	if err := store.RetireBatch(map[string][]peermsg.Key{"t_out": ks[1:]}); err != nil {
+	updates := func(got []string) int {
+		n := 0
+		for _, g := range got {
+			if strings.HasPrefix(g, "upd ") {
+				n++
+			}
+		}
+		return n
+	}
+
+	// 49 keys decay to 0, are sent, then retire together.
+	for _, k := range ks[51:] {
+		if err := store.Set("t_out", k, output.AggregateValues(0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lease()
+	if got := summarize(t, readDaemon(f, in, isMeta)); updates(got) != 49 {
+		t.Fatalf("zeros sent %q", got)
+	}
+	if err := store.RetireBatch(map[string][]peermsg.Key{"t_out": ks[51:]}); err != nil {
+		t.Fatal(err)
+	}
+	lease()
+	if got := summarize(t, readDaemon(f, in, isMeta)); updates(got) != 0 {
+		t.Fatalf("batch of 49 zeros re-sent %q", got)
+	}
+	if st := status(t, m, "a").Stats; st.Rotations != 0 {
+		t.Fatalf("batch of 49 zeros: %d rotations", st.Rotations)
+	}
+
+	// 49 keys still at 5 are withdrawn together.
+	if err := store.RetireBatch(map[string][]peermsg.Key{"t_out": ks[2:51]}); err != nil {
 		t.Fatal(err)
 	}
 	got := summarize(t, readDaemon(f, in, isMeta))
-	st := status(t, m, "a").Stats
-	updates := 0
-	for _, g := range got {
-		if strings.HasPrefix(g, "upd ") {
-			updates++
-		}
-	}
-	if st.Rotations != 1 || updates != 1 {
-		t.Fatalf("batch of 49: %d rotations, re-sent %q", st.Rotations, got)
+	if st := status(t, m, "a").Stats; st.Rotations != 1 || updates(got) != 2 {
+		t.Fatalf("batch of 49 withdrawals: %d rotations, re-sent %q", st.Rotations, got)
 	}
 	time.Sleep(50 * time.Millisecond)
 	if st := status(t, m, "a").Stats; st.Rotations != 1 {

@@ -932,62 +932,134 @@ func TestLiveFreshnessSkew(t *testing.T) {
 }
 
 // TestLiveFreshnessRetire retires one of two published keys under a live
-// lease: the session switches generation and re-sends the other, so the
-// retired key's copy in HAProxy is never authoritative again, and, no
-// longer refreshed, HAProxy expires it after the table's expire. The key
-// still published keeps its authority.
+// lease. Retired as a zero rate the session has sent (the publisher's
+// ordinary retirement), the key's copy stays in HAProxy as a certified 0
+// under the session's unchanged generation, which decides exactly as a
+// missing key, until HAProxy expires it after the table's expire; the
+// session neither rotates nor re-sends, so the key still published keeps
+// its authority in every decision, and the retired key, published again,
+// is authoritative under the same generation. Withdrawn while its rate is
+// not 0, the key makes the session switch generation and re-send the
+// other, so the withdrawn copy is never authoritative again and expires
+// likewise.
 func TestLiveFreshnessRetire(t *testing.T) {
 	const period = time.Second // entries expire after 3 s, refresh every 1 s
-	f := newFresh(t, freshOptions{period: period})
-	defer renewLease(t, f.store)()
-	f.publish(overClient, 1500)
-	f.publish(otherClient, 1500)
-	f.waitProbe(overClient, "authority", authoritative(1500))
-	before := f.waitProbe(otherClient, "authority", authoritative(1500))
-	w := f.watch(otherClient)
-	kept := f.watch(overClient)
-	retired := time.Now()
-	if err := f.m.Retire(lab.OutputTable, clientKey(t, otherClient)); err != nil {
-		t.Fatal(err)
-	}
-	gone := f.waitProbe(otherClient, "HAProxy to expire the retired key", func(p lab.ProbeResponse) bool {
-		return p.Version == 0
-	})
-	goneAt := time.Now()
-	time.Sleep(time.Second)
-	ds, keptDs := w.end(), kept.end()
 	expire := lab.ExpiryFactor * period
-	lastAgg, oldCopy := time.Duration(-1), 0
-	for _, d := range ds {
-		since := d.sent.Sub(retired)
-		if d.p.Aggregate() && since > lastAgg {
-			lastAgg = since
+	t.Run("zero", func(t *testing.T) {
+		f := newFresh(t, freshOptions{period: period})
+		defer renewLease(t, f.store)()
+		f.publish(overClient, 1500)
+		f.publish(otherClient, 1500)
+		f.waitProbe(overClient, "authority", authoritative(1500))
+		before := f.waitProbe(otherClient, "authority", authoritative(1500))
+		w := f.watch(otherClient)
+		kept := f.watch(overClient)
+		f.publish(otherClient, 0)
+		zero := f.waitProbe(otherClient, "the certified zero", authoritative(0))
+		retired := time.Now()
+		if err := f.m.Retire(lab.OutputTable, clientKey(t, otherClient)); err != nil {
+			t.Fatal(err)
 		}
-		if d.p.Version != 0 {
-			oldCopy++
-			if d.p.Gen != before.Gen {
-				t.Errorf("the retired key was re-sent: %+v", d.p)
+		gone := f.waitProbe(otherClient, "HAProxy to expire the retired key", func(p lab.ProbeResponse) bool {
+			return p.Version == 0
+		})
+		goneAt := time.Now()
+		time.Sleep(time.Second)
+		ds, keptDs := w.end(), kept.end()
+		zeroCopy := 0
+		for _, d := range ds {
+			if d.sent.Before(retired) {
+				continue
+			}
+			if d.p.Status != http.StatusOK {
+				t.Errorf("the retired key denied a request: %+v", d.p)
+			}
+			if d.p.Version != 0 {
+				zeroCopy++
+				if d.p.Rate != 0 || d.p.Gen != before.Gen {
+					t.Errorf("the retired key's copy is not the certified zero: %+v", d.p)
+				}
 			}
 		}
-	}
-	if lastAgg > 100*time.Millisecond {
-		t.Errorf("the retired key was aggregate %v after Retire", lastAgg)
-	}
-	if took := goneAt.Sub(retired); took > expire+time.Second {
-		t.Errorf("HAProxy kept the retired key %v, beyond its %v expire", took, expire)
-	}
-	keptLocal := 0
-	for _, d := range keptDs {
-		if !d.p.Aggregate() {
-			keptLocal++
+		if took := goneAt.Sub(retired); took > expire+time.Second {
+			t.Errorf("HAProxy kept the retired key %v, beyond its %v expire", took, expire)
 		}
-	}
-	if last := keptDs[len(keptDs)-1].p; !authoritative(1500)(last) || last.Gen == before.Gen || keptLocal > 5 {
-		t.Fatalf("the published key after the rotation: %d of %d decisions local, last %+v", keptLocal,
-			len(keptDs), last)
-	}
-	st := status(t, f.m, "a").Stats
-	t.Logf("retired key: %d decisions still saw its old-generation copy, none aggregate after %v; gone from HAProxy %v after Retire (expire %v): %+v; kept key: %d of %d decisions local around the rotation; %d rotations",
-		oldCopy, lastAgg.Round(time.Millisecond), goneAt.Sub(retired).Round(time.Millisecond), expire, gone, keptLocal,
-		len(keptDs), st.Rotations)
+		keptLocal := 0
+		for _, d := range keptDs {
+			if !d.p.Aggregate() || d.p.Gen != before.Gen {
+				keptLocal++
+			}
+		}
+		st := status(t, f.m, "a").Stats
+		if keptLocal != 0 || st.Rotations != 0 || st.Generation != uint32(before.Gen) {
+			t.Fatalf("the published key around the retirement: %d of %d decisions local or under another "+
+				"generation; %d rotations, generation %d -> %d", keptLocal, len(keptDs), st.Rotations, before.Gen,
+				st.Generation)
+		}
+		f.publish(otherClient, 1500)
+		again := f.waitProbe(otherClient, "authority after republishing", authoritative(1500))
+		if again.Gen != before.Gen {
+			t.Fatalf("republished under generation %d, want %d", again.Gen, before.Gen)
+		}
+		t.Logf("retired zero: %d decisions saw the certified zero (%+v), all 200; gone from HAProxy %v after "+
+			"Retire (expire %v): %+v; kept key: %d of %d decisions aggregate; %d rotations; republished: %+v",
+			zeroCopy, zero, goneAt.Sub(retired).Round(time.Millisecond), expire, gone, len(keptDs)-keptLocal,
+			len(keptDs), st.Rotations, again)
+	})
+	t.Run("withdrawn", func(t *testing.T) {
+		f := newFresh(t, freshOptions{period: period})
+		defer renewLease(t, f.store)()
+		f.publish(overClient, 1500)
+		f.publish(otherClient, 1500)
+		f.waitProbe(overClient, "authority", authoritative(1500))
+		before := f.waitProbe(otherClient, "authority", authoritative(1500))
+		w := f.watch(otherClient)
+		kept := f.watch(overClient)
+		retired := time.Now()
+		if err := f.m.Retire(lab.OutputTable, clientKey(t, otherClient)); err != nil {
+			t.Fatal(err)
+		}
+		gone := f.waitProbe(otherClient, "HAProxy to expire the withdrawn key", func(p lab.ProbeResponse) bool {
+			return p.Version == 0
+		})
+		goneAt := time.Now()
+		time.Sleep(time.Second)
+		ds, keptDs := w.end(), kept.end()
+		lastAgg, oldCopy := time.Duration(-1), 0
+		for _, d := range ds {
+			since := d.sent.Sub(retired)
+			if d.p.Aggregate() && since > lastAgg {
+				lastAgg = since
+			}
+			if d.p.Version != 0 {
+				oldCopy++
+				if d.p.Gen != before.Gen {
+					t.Errorf("the withdrawn key was re-sent: %+v", d.p)
+				}
+			}
+		}
+		if lastAgg > 100*time.Millisecond {
+			t.Errorf("the withdrawn key was aggregate %v after Retire", lastAgg)
+		}
+		if took := goneAt.Sub(retired); took > expire+time.Second {
+			t.Errorf("HAProxy kept the withdrawn key %v, beyond its %v expire", took, expire)
+		}
+		keptLocal := 0
+		for _, d := range keptDs {
+			if !d.p.Aggregate() {
+				keptLocal++
+			}
+		}
+		if last := keptDs[len(keptDs)-1].p; !authoritative(1500)(last) || last.Gen == before.Gen || keptLocal > 5 {
+			t.Fatalf("the published key after the rotation: %d of %d decisions local, last %+v", keptLocal,
+				len(keptDs), last)
+		}
+		st := status(t, f.m, "a").Stats
+		if st.Rotations != 1 {
+			t.Errorf("%d rotations, want 1", st.Rotations)
+		}
+		t.Logf("withdrawn key: %d decisions still saw its old-generation copy, none aggregate after %v; gone from HAProxy %v after Retire (expire %v): %+v; kept key: %d of %d decisions local around the rotation; %d rotations",
+			oldCopy, lastAgg.Round(time.Millisecond), goneAt.Sub(retired).Round(time.Millisecond), expire, gone,
+			keptLocal, len(keptDs), st.Rotations)
+	})
 }

@@ -403,3 +403,92 @@ and CPU, host idle time, and the daemon's CPU and queues, per phase):
   `make load` unchanged; its result is recorded here as a dated
   follow-up. Proposals (2) and (3) remain owner decisions. The phase
   stays blocked on the 250 ms p99 at the frozen workload until then.
+- Follow-up (2026-10-09, retirement): the bounded step of proposal (1),
+  as the orchestrator scoped it (phase 06 Amendment (2026-10-09)):
+  ordinary retirement of a zero rate no longer rotates generations or
+  re-sends the output; withdrawal of a non-zero rate, and a zero a
+  session had not read when retired, still rotate. Recipe, manifests,
+  and targets unchanged; manifest SHA-256 identical
+  (`8fbcdc41401cf54010c9b1db91e00ce77b5d0b0548a672ea4a2e6883521eb937`).
+  Tree: HEAD 6066650 plus the follow-up's uncommitted changes. Gates
+  first: `make check` pass (`artifacts/orch/ret/check-1.log`), `make
+  lab-test` both builds exit 0 (`artifacts/orch/ret/lab-test-1.log`).
+  Reports: `artifacts/load/20261009T102618Z-haproxy-3.4.6-56332c5/`
+  (log `artifacts/ret/load-3.4.6.log`),
+  `artifacts/load/20261009T104302Z-haproxy-3.2.25-70469d3/`
+  (`artifacts/ret/load-3.2.25.log`), sweep
+  `artifacts/load/20261009T110149Z-haproxy-3.4.6-56332c5/`
+  (`artifacts/ret/load-sweep-3.4.6.log`).
+
+  | Frozen `make load` (baseline → follow-up) | 3.4.6                    | 3.2.25                   |
+  | ----------------------------------------- | ------------------------ | ------------------------ |
+  | Verdict                                   | 7 → 5 violations, FAILED | 8 → 5 violations, FAILED |
+  | Propagation p99 steady                    | 1486.3 → **83.5 ms**     | 1558.1 → **118.6 ms**    |
+  | Propagation p99 churn                     | 4486.1 → 927.3 ms        | 3883.0 → 959.7 ms        |
+  | Authority-loss samples (steady + churn)   | 54 + 157 → **0 + 8**     | 59 + 153 → **0 + 8**     |
+  | Decay: max node lag / tracked with loss   | 4804 → 1865 ms / 29 → 15 | 3807 → 1108 ms / 29 → 15 |
+  | Restart recovery (readyz)                 | 10.4 → 12.6 s            | 11.0 → 9.4 s             |
+  | Daemon peak RSS                           | 789 → 629 MiB            | 796 → 641 MiB            |
+  | Churn accepted / schedule overrun         | 100% / 0.15 s            | 100% / 0.00 s (was 2.05) |
+
+  Remaining violations on both builds: `churn_propagation_p99`,
+  `churn_propagation_authority_loss`, `decay_zero_lag`,
+  `decay_timeouts`, and the coverage consequence. Steady now meets the
+  250 ms bound with no authority loss; 3.2.25's churn overrun is gone.
+  The decay p50 is 1743 ms on 3.4.6 and 4 ms on 3.2.25 (baseline 4/4).
+  This comes from how the measurement lines up with two scheduled
+  events, not a 3.4.6 regression (reviewer attribution, review 1 S1).
+  All 15 decay samples with authority loss share one synchronized
+  "native zero" instant at sessions-connected + 200 s: during the
+  refresh burst the source's CLI reply for the key is empty and is read
+  as absent. This predates the follow-up and is present in the
+  baseline. All 15 lose authority in the refresh window. `nodeZero`
+  dates each node's zero at the first live reading after the burst. On
+  3.4.6 the burst began about 100 ms before that instant, so all 15
+  lag 0.9-1.9 s. On 3.2.25 it began about 100 ms after it for 11 of
+  them, which lag 2-4 ms. `decay_timeouts` = 15 counts exactly these
+  samples. Known measurement limitation (review 1 S4, not fixed here,
+  the driver being frozen): `nativeRate` should retry an empty CLI
+  reply before treating the key as absent.
+- The 10 s bursts are gone. Steady has no sample over 250 ms on 3.4.6
+  and one on 3.2.25 (315 ms, 273 ms of it waiting for a publisher
+  pass), and the monitor shows no output-update or queue rise at any
+  retirement round. In churn the slow samples are one window per run, 9
+  to 11 s after churn starts (3.4.6: 8 samples, 06:29:40.9-42.7, all
+  with authority loss; 3.2.25: 8, 06:46:25.2-27.0), plus a few samples
+  of 280-400 ms that wait for a publisher pass. That window is the
+  periodic whole-output refresh (phase 06 R2-F1, R = a third of the
+  10-minute output expire = 200 s), which first fires 200 s after the
+  sessions connect, and so lands in churn. In it the output updates
+  rise from about 270k/s to 566k and 813k in two seconds (about one
+  whole re-send to each of the 4 sessions), the queue peaks at 1.0 MB,
+  publication lag at 788 ms, the longest publisher pass at 690 ms, and
+  HAProxy idle falls to 1%. The sweep shows the same thing: its only
+  queue bursts are at 07:05:11 and 07:08:32, exactly 200 s and 400 s
+  after population.
+
+  | Sweep, 3.4.6 (offered/source) | baseline p99, loss  | follow-up: accepted, p99, authority loss |
+  | ----------------------------- | ------------------- | ---------------------------------------- |
+  | 1000                          | 15.6 ms, 0          | 100%, 14.8 ms, 0                         |
+  | 2500                          | 581.6 ms, 4         | 100%, 13.7 ms, 0                         |
+  | 5000                          | 613.6 ms, 0         | 100%, 18.6 ms, 0                         |
+  | 7500                          | 1567.1 ms, 24       | 100%, 37.3 ms, 0                         |
+  | 10000                         | 1047.7 ms, 19       | 100%, 53.0 ms, 0                         |
+  | 12500                         | 1244.8 ms, 21       | 100%, 105.3 ms, 0                        |
+  | 15000                         | shortfall, 1289.4ms | shortfall (+1.15 s), 1528.2 ms, 9        |
+
+  The 250 ms latency target now holds up to 12500/s/source (it held
+  only at 1000 before). At 15000 the measurement window contains the
+  400 s refresh as well as the throughput shortfall. The 7500 warm-up
+  window held the 200 s refresh, which was not sampled.
+- What limits it now: the periodic refresh, a whole-output re-send to
+  every session at once (about 250000 keys each), is the one remaining
+  burst. Steady CPU (profile `records/load-daemon-*-cpu-1.pprof`, 30 s
+  steady, 3.4.6): GC about 30% (span class lookups, span scan), syscalls
+  11%, the publisher's due heap 7%, `snapshot.(*Store).KeyViews` 9%,
+  `output.(*Store).Set` 6%, `output.(*Store).Changes` 4%. Proposal, for
+  the orchestrator and owner (not applied): spread the refresh, sending
+  each session's re-send in slices across R rather than all at once and
+  keeping the marker after the values each slice certifies, or stagger
+  the refresh across sessions. Then re-run `make load` unchanged. The
+  phase 18 Status, acceptance boxes, and README box are unchanged here.

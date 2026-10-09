@@ -215,7 +215,14 @@ quota. Keep the configurations alongside the implementation and cite them here.
     denials), so no missing key is ever interpreted as zero; incomplete
     publication is a revoked or expired lease. Zero-rate keys that need
     no further evaluation are retired in batches every 10 s
-    (`RetireInterval`), the phase 06 retirement hand-off.
+    (`RetireInterval`), the phase 06 retirement hand-off. (Amended
+    2026-10-09, see [06](06-freshness-gate.md) Amendment: a zero is
+    retired in the round after the one that wrote it, and for a session
+    that has sent the zero its retirement no longer rotates generations
+    or re-sends the output (a session that had not read the zero still
+    rotates); HAProxy's
+    retained certified 0 decides as a missing key. A withdrawal of a
+    non-zero rate still rotates.)
   - `Uncertain` totals are published and counted (`Stats.Uncertain`).
   - Destination queues: each session now sends through its own ordered
     byte queue drained by a writer goroutine (`peersession/writer.go`),
@@ -348,7 +355,9 @@ quota. Keep the configurations alongside the implementation and cite them here.
     removed on an invalid table, absent keys wake nothing),
     `TestOutputRetireBatch` (`sources`: 49 keys retired in one batch cost
     the session one rotation and one re-send), `TestRetireIdleBatch`
-    (`publish`).
+    (`publish`). (Since 2026-10-09 a batch of sent zeros costs no
+    rotation or re-send; a batch of non-zero withdrawals still costs one
+    of each; see [06](06-freshness-gate.md) Amendment.)
   - Checks: `make check` pass (`artifacts/check-10-b4.log`); peersession,
     sources, publish, and output tests under `-race`, 3 runs each, pass
     (`artifacts/p10/race-b4.log`); full `make lab-test` on the final tree,

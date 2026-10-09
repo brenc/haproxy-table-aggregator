@@ -223,8 +223,10 @@ type Stats struct {
 	LiveMarker bool
 	// Generation is the session's current output generation.
 	Generation uint32
-	// Rotations counts generation changes after Store.Retire, each with
-	// a full re-send of the output.
+	// Rotations counts generation changes, each with a full re-send of
+	// the output: after a retirement that could leave a non-zero value
+	// this session certified behind (output.Retirements.Decertifies),
+	// never for an ordinary retirement of a zero rate it has sent.
 	Rotations uint64
 	// OutQueued is how many bytes wait in the session's send queue, and
 	// MaxOutQueued the most that ever waited in this session.
@@ -338,10 +340,11 @@ type Conn struct {
 	deferred   atomic.Uint64
 
 	// gen is the session's current output generation, changed only when
-	// a Retire is seen (retiredSeen is the store's count then).
+	// a retirement requires it (retiredSeen is the store's Retirements
+	// as of the last read that advanced outSeq).
 	gen         uint32
 	genA        atomic.Uint32
-	retiredSeen uint64
+	retiredSeen output.Retirements
 	rotations   atomic.Uint64
 }
 
@@ -438,7 +441,7 @@ func NewConn(nc net.Conn, opts Options) (*Conn, error) {
 		}
 		c.gen = c.opts.Generation
 		c.genA.Store(c.gen)
-		c.retiredSeen = opts.Output.Retired()
+		c.retiredSeen = opts.Output.Retirements()
 		if opts.Refresh == 0 {
 			for _, def := range opts.Output.Tables() {
 				if k, _ := opts.Output.Kind(def.Name); k != output.KindAggregate {

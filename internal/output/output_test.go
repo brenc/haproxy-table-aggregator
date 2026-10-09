@@ -410,3 +410,67 @@ func TestRetireBatch(t *testing.T) {
 	default:
 	}
 }
+
+// TestRetirementsDecertify checks when a retirement requires a session
+// to switch generation: never for a zero rate the session read before
+// the retirement (its copy is a certified zero, which decides as a
+// missing key), always for a rate that is not 0 (a withdrawal), and for a
+// zero rate the session had not read when it was retired (its copy may
+// still hold an earlier rate). Changes reads the changes and the
+// retirements at one instant.
+func TestRetirementsDecertify(t *testing.T) {
+	s := newStore(t, output.StoreOptions{})
+	k1, k2, k3 := key(t, "2001:db8:1::"), key(t, "2001:db8:2::"), key(t, "2001:db8:3::")
+	for _, k := range []peermsg.Key{k1, k2, k3} {
+		if err := s.Set("out", k, output.AggregateValues(5)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, seq, seen := s.Changes(0)
+
+	// k1 decays to 0; a session reads the zero, then k1 retires.
+	if err := s.Set("out", k1, output.AggregateValues(0)); err != nil {
+		t.Fatal(err)
+	}
+	if _, cur, r := s.Changes(seq); r != seen {
+		t.Fatalf("retirements changed without a retirement: %+v", r)
+	} else {
+		seq = cur
+	}
+	if err := s.Retire("out", k1); err != nil {
+		t.Fatal(err)
+	}
+	e, cur, r := s.Changes(seq)
+	if len(e) != 0 || r.Keys != 1 || r.Live != 0 || r.Decertifies(seen, seq) {
+		t.Fatalf("zero read before its retirement: changes %v, %+v decertifies at %d", e, r, seq)
+	}
+	seen, seq = r, cur
+
+	// k2 decays to 0 and retires before the session reads the zero.
+	if err := s.Set("out", k2, output.AggregateValues(0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Retire("out", k2); err != nil {
+		t.Fatal(err)
+	}
+	e, cur, r = s.Changes(seq)
+	if len(e) != 0 || !r.Decertifies(seen, seq) {
+		t.Fatalf("zero retired unread: changes %v, %+v does not decertify at %d", e, r, seq)
+	}
+	// A session that had read the zero would not have rotated.
+	if r.Decertifies(seen, cur) {
+		t.Fatalf("%+v decertifies a session current to %d", r, cur)
+	}
+	seen, seq = r, cur
+
+	// k3 is withdrawn at 5, however current the session.
+	if err := s.Retire("out", k3); err != nil {
+		t.Fatal(err)
+	}
+	if _, cur, r = s.Changes(seq); r.Live != 1 || !r.Decertifies(seen, cur) {
+		t.Fatalf("withdrawal of a non-zero rate: %+v does not decertify", r)
+	}
+	if r.Decertifies(r, cur) {
+		t.Fatal("unchanged retirements decertify")
+	}
+}

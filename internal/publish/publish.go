@@ -61,8 +61,15 @@
 //
 // A key whose published rate is 0 and that needs no further evaluation
 // (it has decayed, or its entries have expired) is retired from the
-// output in batches, every RetireInterval: each batch costs every session
-// one full re-send under a new generation (output.Store.Retire).
+// output in batches, every RetireInterval. The key simply leaves the
+// output store: HAProxy keeps the certified zero each session sent until
+// its table expires it, and a certified zero decides exactly as a missing
+// key, so no session rotates its generation or re-sends its output for
+// it (output.Store.Retire; a session that had not yet sent the zero
+// still rotates). A key withdrawn while its published rate is not 0
+// (it could not be evaluated) is retired at once, and every session
+// rotates its generation and re-sends the remaining output, so that no
+// later marker certifies HAProxy's copy of the withdrawn value.
 //
 // # Bounds
 //
@@ -262,6 +269,9 @@ type keyState struct {
 	uncertain bool
 	due       time.Time // next evaluation without input; zero if none
 	index     int       // position in Publisher.due; -1 if not due
+	// zeroRound is Publisher.rounds when the store last received a 0
+	// for the key: retireIdle retires it only in a later round.
+	zeroRound uint64
 }
 
 // dueHeap orders the keys that are due without input by due time
@@ -327,6 +337,8 @@ type Publisher struct {
 	leased     bool
 	lastLease  time.Time
 	lastRetire time.Time
+	// rounds counts retireIdle calls.
+	rounds uint64
 
 	// warned limits the per-key warnings to one a second each (see
 	// warnLimited); owned by the pass loop.
@@ -572,7 +584,7 @@ func (p *Publisher) Pass() time.Time {
 		// the next passes retry only the refused keys.
 		p.requeue(dirty)
 		if wall.Sub(p.lastRetire) >= p.retire {
-			p.retireIdle()
+			p.retireIdle(true)
 			p.lastRetire = wall
 		}
 		p.revoke(ReasonCapacity, fmt.Sprintf("published key capacity %d reached", p.out.MaxKeys()))
@@ -583,7 +595,7 @@ func (p *Publisher) Pass() time.Time {
 		p.setLease(wall)
 	}
 	if wall.Sub(p.lastRetire) >= p.retire {
-		p.retireIdle()
+		p.retireIdle(false)
 		p.lastRetire = wall
 	}
 	p.publishStats()
@@ -716,6 +728,9 @@ func (p *Publisher) decide(i int, k peermsg.Key, rt aggregate.RateTotal, err err
 		p.update(func(s *Stats) { s.Errors++; s.LastError = serr.Error() })
 		return evaluated
 	}
+	if v == 0 && (st.value != 0 || !st.published) {
+		st.zeroRound = p.rounds
+	}
 	st.value, st.published, st.saturated, st.uncertain = v, true, saturated, rt.Uncertain
 	return evaluated
 }
@@ -750,8 +765,9 @@ func (p *Publisher) account(st *keyState, sign int) {
 	}
 }
 
-// withdraw removes k from the output at once, if published. Callers
-// account for st.
+// withdraw removes k from the output at once, if published, whatever its
+// published value: a non-zero one makes every session rotate its
+// generation (output.Store.Retire). Callers account for st.
 func (p *Publisher) withdraw(r Route, k peermsg.Key, st *keyState) {
 	if !st.published {
 		return
@@ -765,14 +781,25 @@ func (p *Publisher) withdraw(r Route, k peermsg.Key, st *keyState) {
 // retireIdle retires every published key whose rate is 0 and needs no
 // further evaluation, and forgets keys that are neither published nor
 // pending.
-func (p *Publisher) retireIdle() {
+//
+// Unless force is set, a key is retired only if its 0 was written to the
+// output store before the previous retirement round, a RetireInterval
+// or more ago, so that every session keeping up has sent that 0 and
+// retiring it costs no session a rotation (output.Retirements); a key
+// therefore stays published as 0 for between one and two intervals. The
+// over-capacity pass forces retirement of every such key at once, to make
+// room as soon as possible: a session that has not sent a 0 it retires
+// then rotates its generation and re-sends its output.
+func (p *Publisher) retireIdle(force bool) {
+	round := p.rounds
+	p.rounds++
 	batch := map[string][]peermsg.Key{}
 	for i, r := range p.routes {
 		for k, st := range p.keys[i] {
 			if !st.due.IsZero() {
 				continue
 			}
-			if st.published && st.value != 0 {
+			if st.published && (st.value != 0 || !force && st.zeroRound >= round) {
 				continue
 			}
 			if st.published {
@@ -795,8 +822,9 @@ func (p *Publisher) retireIdle() {
 	if len(batch) == 0 {
 		return
 	}
-	// One store change for the whole batch: each session rotates and
-	// re-sends once (output.Store.RetireBatch).
+	// One store change for the whole batch. Every key in it holds a
+	// zero rate, so a session that has sent those zeros neither rotates
+	// nor re-sends (output.Store.RetireBatch).
 	if err := p.out.RetireBatch(batch); err == nil {
 		var n uint64
 		for _, ks := range batch {

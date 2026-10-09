@@ -354,5 +354,7 @@ the unresolved tradeoff rather than deleting the guardrail.
   Carried to phase 18:
   full-pass cost at the default caps (1.04 s here, above the lease); the
   periodic O(keys) work that remains (retirement scan every 10 s, a whole
-  output re-send per session every refresh and per retirement batch);
+  output re-send per session every refresh and per retirement batch;
+  since 2026-10-09 a retirement batch of sent zeros re-sends nothing,
+  see [06](06-freshness-gate.md) Amendment);
   worst-case queue memory is sessions × 64 MiB.

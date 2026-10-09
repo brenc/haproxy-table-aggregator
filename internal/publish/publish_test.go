@@ -566,7 +566,10 @@ func TestInvalidOptions(t *testing.T) {
 }
 
 // TestRetireIdleBatch checks that one retirement pass removes all its
-// zero-rate keys from the output in one store change.
+// zero-rate keys from the output in one store change, and only once their
+// zeros have been in the output store since an earlier retirement round:
+// every session keeping up has sent them, so retiring them rotates no
+// session's generation (output.Retirements).
 func TestRetireIdleBatch(t *testing.T) {
 	h := newHarness(t, publish.Options{RetireInterval: time.Millisecond})
 	h.sync("a")
@@ -582,10 +585,23 @@ func TestRetireIdleBatch(t *testing.T) {
 		t.Fatalf("stats %+v", st)
 	}
 	// The three rates decay to 0 at the same moment: the pass that
-	// evaluates them publishes the zeros and, its retirement being due,
-	// retires them together.
+	// evaluates them publishes the zeros. Its retirement round is due,
+	// but the zeros are newer than the previous round, so they stay.
 	h.clock.Advance(25 * time.Second)
 	h.heartbeat()
+	time.Sleep(2 * time.Millisecond)
+	h.pub.Pass()
+	if got := h.out.Retired(); got != 0 {
+		t.Fatalf("retired %d keys in the round that wrote their zeros", got)
+	}
+	for _, k := range ks {
+		if v, ok := h.published(k); !ok || v != 0 {
+			t.Fatalf("%v: %d %v, want a published 0", k, v, ok)
+		}
+	}
+	before := h.out.Retirements()
+	// The next round retires them together, as one change of zero rates
+	// that no session up to date has to rotate for.
 	time.Sleep(2 * time.Millisecond)
 	h.pub.Pass()
 	if got := h.out.Retired(); got != 3 {
@@ -595,6 +611,10 @@ func TestRetireIdleBatch(t *testing.T) {
 		if _, ok := h.published(k); ok {
 			t.Fatalf("%v still published", k)
 		}
+	}
+	_, cur := h.out.Since(0)
+	if r := h.out.Retirements(); r.Live != 0 || r.Decertifies(before, cur) {
+		t.Fatalf("retirements %+v: decertify a session current to %d", r, cur)
 	}
 	if st := h.pub.Stats(); st.Retired != 3 || st.Published != 0 {
 		t.Fatalf("stats %+v", st)

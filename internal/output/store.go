@@ -102,9 +102,9 @@ type StoreOptions struct {
 // Sessions re-send every entry periodically, so HAProxy keeps each one for
 // as long as it stays in the store. The peers protocol has no deletion:
 // Retire removes a key from the store, and from then on no session sends
-// it, so HAProxy expires its copy after the aggregate table's expire,
-// while a generation change makes that copy non-authoritative at once. A
-// Store holds at most one entry per table and key and at most
+// it, so HAProxy expires its copy after the aggregate table's expire (see
+// Retire for when a session must also make that copy non-authoritative
+// at once). A Store holds at most one entry per table and key and at most
 // StoreOptions.MaxKeys entries in all, so its size, and every teach and
 // refresh, are bounded; when to retire is the publisher's policy (package
 // publish retires zero-rate keys in batches, and keys it cannot evaluate
@@ -117,10 +117,8 @@ type Store struct {
 	wall    func() time.Time
 	maxKeys int
 
-	// retired counts the keys Retire and RetireBatch removed.
-	retired uint64
-
 	mu      sync.Mutex
+	retired Retirements
 	seq     uint64
 	lease   Lease
 	keys    int                       // entries in all tables
@@ -273,27 +271,65 @@ func (s *Store) Set(table string, key peermsg.Key, values Values) error {
 	return nil
 }
 
+// Retirements summarizes every key a Store has removed (Retire and
+// RetireBatch), so that a session can tell whether a retirement may have
+// left a value it certified behind in HAProxy. It is cumulative; compare
+// two readings with Decertifies.
+type Retirements struct {
+	// Keys counts every key removed.
+	Keys uint64
+	// Live counts removed keys whose rate slot was not 0 when removed.
+	Live uint64
+	// ZeroSeq is the highest change sequence at which a key removed
+	// with a zero rate was last set.
+	ZeroSeq uint64
+}
+
+// Decertifies reports whether a session that last saw prev, and that had
+// read every change up to sequence seq before reading r together with the
+// changes after seq (Changes), must switch to a new generation before it
+// writes another marker.
+//
+// HAProxy keeps a retired key's last value under the generation the
+// session sent it with, and every later marker of that generation
+// certifies it until it expires there. That is harmless when the value is
+// a zero rate the session has sent: a certified zero decides exactly as a
+// missing key (the aggregate limit, at least 1, can only add denials), so
+// nothing needs de-certifying. It is not when the removed value was not
+// zero (a withdrawn key), or when the session has not read the key's last
+// change (its copy may still hold an earlier, non-zero rate): then the
+// session must rotate. Comparing the highest such sequence with seq is
+// conservative: it may ask for a rotation a session did not strictly need.
+func (r Retirements) Decertifies(prev Retirements, seq uint64) bool {
+	return r.Live != prev.Live || r.Keys != prev.Keys && r.ZeroSeq > seq
+}
+
 // Retire removes key from the aggregate table named table, if present, so
-// that no session teaches or refreshes it again. Every session then
-// switches to a new generation and re-sends the remaining output before
-// its next marker, so HAProxy's copy of the key keeps the old generation:
-// no later marker certifies it, and HAProxy expires it after the table's
-// expire. Until that re-send and marker reach the source, the copy stays
-// as authoritative as the marker already there, which is the same bound a
-// value change has. Each Retire that removes a key costs every session a
-// full re-send (retirements seen at one wake-up share it), and every
+// that no session teaches or refreshes it again; HAProxy expires its copy
+// after the table's expire. It fails, wrapping ErrInvalid, for an unknown
+// or metadata table.
+//
+// Retiring a key whose rate is 0 costs a session nothing more, provided
+// the session has already read that zero: its copy is a certified zero,
+// which decides as a missing key does. Retiring a key whose rate is not 0
+// (the publisher withdrawing a value it cannot certify) costs every
+// session a new generation and a full re-send before its next marker, so
+// that HAProxy's copy keeps the old generation and no later marker
+// certifies it; until then the copy stays as authoritative as the marker
+// already there, the bound a value change has. A session that had not yet
+// read a zero-rate key's last change rotates likewise (see Decertifies).
+// Retirements one session read sees share one rotation, and every
 // remaining key reads as local from its re-send until the new marker
-// arrives, so a publisher should retire keys together (RetireBatch). It
-// fails, wrapping ErrInvalid, for an unknown or metadata table.
+// arrives, so a publisher should retire keys together (RetireBatch).
 func (s *Store) Retire(table string, key peermsg.Key) error {
 	return s.RetireBatch(map[string][]peermsg.Key{table: {key}})
 }
 
 // RetireBatch retires every listed key of every listed aggregate table at
-// once, as Retire does for one: the removals are one change, so each
-// session rotates its generation and re-sends the remaining output once
-// for the whole batch. It fails, wrapping ErrInvalid, before removing
-// anything if any table is unknown or a metadata table.
+// once, as Retire does for one: the removals are one change, so a session
+// that must rotate for them rotates and re-sends once for the whole
+// batch. It fails, wrapping ErrInvalid, before removing anything if any
+// table is unknown or a metadata table.
 func (s *Store) RetireBatch(keys map[string][]peermsg.Key) error {
 	for table := range keys {
 		if _, ok := s.index[table]; !ok || s.kinds[table] != KindAggregate {
@@ -311,6 +347,11 @@ func (s *Store) RetireBatch(keys map[string][]peermsg.Key) error {
 				delete(s.entries[i], key)
 				s.keys--
 				removed++
+				if e.values[SlotRate] != 0 {
+					s.retired.Live++
+				} else {
+					s.retired.ZeroSeq = max(s.retired.ZeroSeq, e.seq)
+				}
 			}
 		}
 		// Go maps keep their peak size: rebuild one that is mostly
@@ -326,14 +367,21 @@ func (s *Store) RetireBatch(keys map[string][]peermsg.Key) error {
 	if removed == 0 {
 		return nil
 	}
-	s.retired += uint64(removed)
+	s.retired.Keys += uint64(removed)
 	s.notify()
 	return nil
 }
 
-// Retired returns how many keys Retire has removed so far; a session that
-// sees it change switches generation before writing another marker.
+// Retired returns how many keys Retire and RetireBatch have removed so
+// far.
 func (s *Store) Retired() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.retired.Keys
+}
+
+// Retirements returns the current Retirements.
+func (s *Store) Retirements() Retirements {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.retired
@@ -448,6 +496,14 @@ func (s *Store) Changed() <-chan struct{} {
 // sequence to the next call yields exactly the later changes. It costs
 // the entries it returns (O(r log r)), however large the store.
 func (s *Store) Since(seq uint64) ([]Entry, uint64) {
+	out, cur, _ := s.Changes(seq)
+	return out, cur
+}
+
+// Changes is Since, and also returns the Retirements as of the same
+// instant, so that a session can tell whether a key retired before it
+// read its last change (see Retirements.Decertifies).
+func (s *Store) Changes(seq uint64) ([]Entry, uint64, Retirements) {
 	type change struct {
 		Entry
 		table int
@@ -466,7 +522,7 @@ func (s *Store) Since(seq uint64) ([]Entry, uint64) {
 	for ; e != nil; e = e.next {
 		changes = append(changes, change{Entry{Table: s.defs[e.table].Name, Key: e.key, Values: e.values, Seq: e.seq}, e.table})
 	}
-	cur := s.seq
+	cur, retired := s.seq, s.retired
 	s.mu.Unlock()
 	// The list is in sequence order already; a stable sort by table
 	// keeps it within each table.
@@ -475,7 +531,7 @@ func (s *Store) Since(seq uint64) ([]Entry, uint64) {
 	for i, c := range changes {
 		out[i] = c.Entry
 	}
-	return out, cur
+	return out, cur, retired
 }
 
 // Len returns the number of entries the aggregate tables hold.

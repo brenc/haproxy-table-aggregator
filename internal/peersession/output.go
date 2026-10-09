@@ -47,7 +47,7 @@ func (c *Conn) watchOutput(ctx context.Context) (stop func()) {
 // request from the source. Tables the source has not announced are left
 // for teachTable.
 func (c *Conn) teach(ctx context.Context) error {
-	if err := c.resend(ctx); err != nil {
+	if err := c.resend(ctx, false); err != nil {
 		return err
 	}
 	c.teaches.Add(1)
@@ -75,19 +75,30 @@ func (c *Conn) refresh(ctx context.Context, now time.Time) error {
 	if now.Before(c.refreshAt) {
 		return nil
 	}
-	if err := c.resend(ctx); err != nil {
+	if err := c.resend(ctx, false); err != nil {
 		return err
 	}
 	c.refreshes.Add(1)
 	return nil
 }
 
-// rotate switches the session to a new generation after Store.Retire and
-// re-sends the remaining output under it; the lease follows in the same
-// publish. HAProxy's copies of retired keys keep the old generation, which
-// no later marker of this session matches, and expire there because no
-// session sends them again.
-func (c *Conn) rotate(ctx context.Context) error {
+// retirements records r, read together with the changes after c.outSeq,
+// and reports whether a retirement it shows requires a new generation
+// (output.Retirements.Decertifies). Every read that advances c.outSeq
+// passes through here, so a key retired before this session read its
+// last change is always seen by a read whose cursor precedes that change.
+func (c *Conn) retirements(r output.Retirements) bool {
+	rotate := r.Decertifies(c.retiredSeen, c.outSeq)
+	c.retiredSeen = r
+	return rotate
+}
+
+// rotate switches the session to a new generation. HAProxy's copies of
+// keys retired since keep the old generation, which no later marker of
+// this session matches, and expire there because no session sends them
+// again; resend, which calls it, re-sends the remaining output under the
+// new generation before the next marker.
+func (c *Conn) rotate() error {
 	for {
 		g, err := output.NewGeneration()
 		if err != nil {
@@ -100,14 +111,20 @@ func (c *Conn) rotate(ctx context.Context) error {
 	}
 	c.genA.Store(c.gen)
 	c.rotations.Add(1)
-	return c.resend(ctx)
+	return nil
 }
 
 // resend sends every ready table's definition and entries, records the
 // store sequence it is current to, and makes the next publish write the
-// lease again.
-func (c *Conn) resend(ctx context.Context) error {
-	entries, seq := c.opts.Output.Since(0)
+// lease again. It first rotates the generation if rotate is set or the
+// store retired a key that requires it (see retirements).
+func (c *Conn) resend(ctx context.Context, rotate bool) error {
+	entries, seq, retired := c.opts.Output.Changes(0)
+	if c.retirements(retired) || rotate {
+		if err := c.rotate(); err != nil {
+			return err
+		}
+	}
 	next := 0
 	for _, t := range c.outs {
 		if t.ready {
@@ -190,13 +207,15 @@ func (c *Conn) publish(ctx context.Context) error {
 		c.markerPending.Store(true)
 		defer c.markerPending.Store(false)
 	}
-	if r := c.opts.Output.Retired(); r != c.retiredSeen {
-		c.retiredSeen = r
-		if err := c.rotate(ctx); err != nil {
+	entries, seq, retired := c.opts.Output.Changes(c.outSeq)
+	if c.retirements(retired) {
+		// The incremental changes are superseded by the full re-send
+		// under the new generation.
+		if err := c.resend(ctx, true); err != nil {
 			return err
 		}
+		entries, seq = nil, c.outSeq
 	}
-	entries, seq := c.opts.Output.Since(c.outSeq)
 	for _, e := range entries {
 		t := c.outNames[e.Table]
 		if t == nil {

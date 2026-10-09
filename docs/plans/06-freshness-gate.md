@@ -208,7 +208,10 @@ reads 0 through `table_gpt`, which fails `agg_meta`.
   marker still certifies only values its session wrote ahead of it. Cost:
   every R, each session sends every key currently in the store once
   (roughly 30–45 bytes per IPv6 key plus framing).
-- Retirement (review finding R3-F1): a key stays in the store, and so in
+- Retirement (review finding R3-F1; **amended 2026-10-09**, see
+  Amendment (2026-10-09) at the end of the execution record: ordinary
+  retirement of a zero rate no longer rotates or re-sends; the text
+  below now holds for withdrawals of non-zero rates): a key stays in the store, and so in
   every refresh and every proxy's table, until the publisher retires it
   with `Store.Retire` (`sources.Manager.Retire`). Retire removes it from
   the store; every session that sees a retirement switches to a new random
@@ -515,3 +518,80 @@ reads 0 through `table_gpt`, which fails `agg_meta`.
   `SetLease`/`Revoke` from source health and data currency with leases of
   at most 1 s, and retire keys they no longer publish (`Retire`); the
   session refresh already keeps published keys present and re-stamped.
+- Amendment (2026-10-09, retirement; orchestrator decision after the
+  phase 18 measurement):
+  - Old rule (R3-F1): every retirement made every session switch to a
+    new random generation and re-send the whole remaining output before
+    its next marker, so that HAProxy's retained copy of a retired key was
+    de-certified at once.
+  - Why it changed: phase 18 measured the cost at scale. The publisher
+    retires decayed keys every 10 s, so every 10 s each session re-sent
+    the whole output (about 250000 keys, 2.8-5.9 MB per session) and the
+    updates and lease markers queued behind it waited until markers
+    expired on the nodes: slow samples in bursts every 10 s, propagation
+    p99 1.2-1.6 s against the 250 ms target
+    ([18](18-load-qualification.md), Results).
+  - New rule: a retirement rotates a session's generation only when it
+    may leave a non-zero value that session certified behind
+    (`output.Retirements.Decertifies`): the removed key's rate slot was
+    not 0 (the publisher's withdraw path), or the session had not read
+    the removed key's last change when it was retired (its copy may still
+    hold an earlier rate; `output.Store.Changes` returns the changes and
+    the retirements at one instant, and every read that advances the
+    session's cursor checks them). Retiring a zero rate the session has
+    sent costs nothing: the key just leaves the store, HAProxy keeps the
+    certified 0 under the current generation until its table expires
+    it, and later markers certify that 0. Under the frozen rule a
+    certified 0 decides exactly as a missing key (the aggregate limit,
+    at least 1, can only add denials, and the local limit is always
+    active; [10](10-publication-enforcement.md)), so no de-certification
+    is needed. Package publish retires a zero only in a retirement round
+    after the one that wrote it (it stays published as 0 for one to two
+    `RetireInterval`s), so every session keeping up has sent it; the
+    over-capacity pass still retires at once, accepting a rotation for
+    sessions that had not sent the zero.
+  - What still rotates: a withdrawal of a non-zero rate (a key that
+    could not be evaluated), and a retirement a stalled or slow session
+    had not read the zero for (that session only). Withdrawal keeps
+    rotation rather than writing a zero first: the zero would be retired
+    before sessions read it, so the unread-zero rule would rotate anyway,
+    and rotation is the measured R3-F1 mechanism.
+  - Proofs preserved: a marker still certifies only values its session
+    wrote ahead of it (the retained 0 was written by the session, in
+    order, before every later marker); a reload teach of a retained
+    certified 0 (old process to new) carries a value that decides as
+    absent, and the old session's marker certifies it only until its own
+    deadline, as before. Stalled delivery cannot leave an earlier non-zero
+    copy certified, by one of two mechanisms. A session that had not
+    read (queued) the 0 when the key retired, for example one deferring
+    output above the soft backlog, rotates before its next marker
+    (`Retirements.Decertifies` compares the retired zero's sequence with
+    the session's cursor, which advances when entries are queued). A
+    session that had queued the 0, but whose writer had not delivered it
+    yet, does not rotate. There the 0 precedes every later marker in the
+    same ordered stream, so HAProxy applies it before any marker that
+    could renew authority. Until then the earlier value is bounded by
+    the marker already delivered and its deadline, the same bound a
+    value change has. Markers, leases, refresh, and teaches are
+    unchanged.
+  - Evidence: `TestLiveFreshnessRetire` now has two subtests on both
+    pinned builds. "zero": the retired key's copy (rate 0, current
+    generation) answered about 300 decisions, every one 200, and HAProxy
+    expired it 3.00-3.01 s after Retire; the kept key was aggregate in
+    every decision (0 of about 400 local) with no rotation, and the key
+    republished at 1500 was authoritative under the same generation.
+    "withdrawn" (retired at 1500): the old assertions, one rotation, no
+    aggregate decision after Retire, expiry 3.01-3.02 s. Fake peer:
+    `TestOutputRetire` ("zero sent": nothing but the next marker after
+    Retire, same generation; "withdrawn": rotation and re-send),
+    `TestOutputRetireBatch` (49 sent zeros: no rotation, no re-send; 49
+    withdrawals: one rotation, one re-send), `TestOutputRetireUnsent` (a
+    zero retired behind a backlog: the session rotates before its next
+    marker and never re-sends the key; fails with the unread-zero check
+    removed), `TestRetirementsDecertify` (`output`),
+    `TestRetireIdleBatch` (`publish`: zeros stay one round, then retire
+    as a batch that decertifies no current session). Gates: `make check`
+    (`artifacts/orch/ret/check-1.log`) and `make lab-test` on both
+    pinned builds (`artifacts/orch/ret/lab-test-1.log`) pass; the load
+    effect is recorded in [18](18-load-qualification.md), Follow-up
+    (2026-10-09, retirement).
