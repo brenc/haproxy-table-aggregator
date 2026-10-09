@@ -1,0 +1,19 @@
+{
+  "local_peer": "htad",
+  "tls": {
+    "cert_file": "/etc/htad/tls/htad.crt",
+    "key_file": "/etc/htad/tls/htad.key",
+    "ca_file": "/etc/htad/tls/sources-ca.pem"
+  },
+  "listen": "192.0.2.10:10200",
+  "diagnostics": {"listen": "127.0.0.1:9180"},
+  "sources": [
+    {"name": "a", "identity": "a.staging.example", "address": "192.0.2.21:10200"},
+    {"name": "b", "identity": "b.staging.example", "address": "192.0.2.22:10200"}
+  ],
+  "tables": [{"name": "htad_shadow_in", "period": "10s"}],
+  "outputs": [
+    {"name": "htad_shadow_agg", "kind": "aggregate", "input": "htad_shadow_in", "expire": "30s"},
+    {"name": "htad_shadow_meta", "kind": "metadata", "expire": "2s"}
+  ]
+}
