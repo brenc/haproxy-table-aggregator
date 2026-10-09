@@ -83,6 +83,37 @@ func TestRenderAggregatorPeers(t *testing.T) {
 	}
 }
 
+// TestRenderLoadMode checks the load qualification's options: the lab
+// listener answers once it tracked the request, before the responder,
+// and the table sizes and expiry follow the options.
+func TestRenderLoadMode(t *testing.T) {
+	p := withAggregator(testParams("fd@3", "fd@4", "fd@5"), "fd@6", "fd@7")
+	p.Direct, p.MaxConn, p.OutSize, p.LabSize, p.ExpireMS = true, 1024, "600000", "300000", "600000"
+	cfg, err := renderConfig(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(cfg)
+	for _, want := range []string{
+		"    maxconn 1024\n",
+		"backend lab_in\n    stick-table type ipv6 size 300000 expire 600000 store",
+		"backend lab_out\n    stick-table type ipv6 size 600000 expire 600000 store gpt(4) peers agg\n",
+		"string ok\n    default_backend responder\n\n# Production-style",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("config lacks %q:\n%s", want, s)
+		}
+	}
+	track := strings.Index(s, "track-sc0 var(txn.lab_key) table lab_in")
+	ret := strings.Index(s, "http-request return status 200 content-type text/plain string ok")
+	if track < 0 || ret < track {
+		t.Errorf("the lab listener must track before it answers:\n%s", s)
+	}
+	if strings.Count(s, "http-request return status 200 content-type") != 1 {
+		t.Errorf("only the lab listener answers directly:\n%s", s)
+	}
+}
+
 func testParams(lab, prod, proxy string) configParams {
 	return configParams{
 		Node: "a", Socket: "/s", LabBind: lab, ProdBinds: []string{prod}, ProxyBind: proxy,
@@ -136,10 +167,13 @@ func TestConfigValidates(t *testing.T) {
 	mtls := withTLS(enforcing, &NodeTLS{Cert: set.SourceCert("a"), CAFile: set.SourceTrust("a"), Identity: set.Identities["a"]})
 	mtlsUnix := mtls
 	mtlsUnix.PeersBind = filepath.Join(t.TempDir(), "peers.sock")
+	loadMode := withTLS(agg, mtls.TLS)
+	loadMode.Direct, loadMode.MaxConn, loadMode.OutSize, loadMode.LabSize = true, 1024, "600000", "300000"
+	loadMode.PeriodMS, loadMode.ExpireMS = "60000", "600000"
 	for name, p := range map[string]configParams{
 		"plain": base, "aggregator": agg, "output first": first, "enforcing": enforcing,
 		"side peers": side, "side peers only": sideOnly, "side table last": sideLast,
-		"mutual TLS": mtls, "mutual TLS on a Unix socket": mtlsUnix,
+		"mutual TLS": mtls, "mutual TLS on a Unix socket": mtlsUnix, "load mode": loadMode,
 	} {
 		cfg, err := renderConfig(p)
 		if err != nil {

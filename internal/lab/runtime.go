@@ -219,3 +219,25 @@ func parseEntry(line string) (Entry, error) {
 	}
 	return e, nil
 }
+
+// ParseTableHeaders parses the output of `show table` without a table
+// name: one header line per table, with its size and the entries in use,
+// and no entries.
+func ParseTableHeaders(dump string) ([]Table, error) {
+	var out []Table
+	for line := range strings.Lines(dump) {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "# table:") {
+			return nil, fmt.Errorf("show table: unexpected line %q", line)
+		}
+		t, err := parseTableHeader(line)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, nil
+}

@@ -220,10 +220,57 @@ func TestParseManifestRejects(t *testing.T) {
 		"uncovered tag":   `{"version": 1, "coverage": ["x"]}`,
 		"bad measurement": `{"version": 1, "packages": [{"path": "./p", "timeout": "1m"}], "scenarios": [{"id": "a",
 			"package": "./p", "test": "TestA", "covers": ["x"], "measurements": [{"name": "m", "unit": "s", "max": 1}]}]}`,
-		"unknown check": `{"version": 1, "acceptance": [{"id": "A", "checks": ["vibes"]}]}`,
+		"unknown check":        `{"version": 1, "acceptance": [{"id": "A", "checks": ["vibes"]}]}`,
+		"recipe not an object": `{"version": 1, "recipe": [1, 2]}`,
 	} {
 		if _, err := ParseManifest([]byte(doc)); err == nil {
 			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// TestDetailsAndUnits: a load run's per-second, byte, and percent
+// measurements are judged like the others, and its detail record reaches
+// the report and the summary.
+func TestDetailsAndUnits(t *testing.T) {
+	recs := append(labRecord("TestA", testSHA),
+		labtest.Record{
+			Kind: labtest.KindMeasurement, Test: "TestA",
+			Measurement: &labtest.Measurement{Name: "achieved", Value: 98.5, Unit: "percent"},
+		},
+		labtest.Record{
+			Kind: labtest.KindMeasurement, Test: "TestA",
+			Measurement: &labtest.Measurement{Name: "rss", Value: 1 << 20, Unit: "bytes"},
+		},
+		labtest.Record{
+			Kind: labtest.KindDetail, Test: "TestA",
+			Detail: &labtest.DetailRecord{Name: "load", Text: "line one\nline two", Data: []byte(`{"x":1}`)},
+		})
+	minAchieved := 99.0
+	r := judge(oneScenario(t, Scenario{
+		Live: true,
+		Measurements: []MeasureSpec{
+			{Name: "achieved", Unit: "percent", Max: 100, Min: &minAchieved, Bound: "recipe"},
+			{Name: "rss", Unit: "bytes", Max: 2 << 20, Bound: "caps"},
+		},
+	}, "pass.jsonl", recs...))
+	wantViolation(t, r, "achieved = 98.5 percent outside the bound [99, 100]")
+	if len(r.Details) != 1 || r.Details[0].Name != "load" || string(r.Details[0].Data) != `{"x":1}` {
+		t.Fatalf("details %+v", r.Details)
+	}
+	var b strings.Builder
+	if err := r.WriteSummary(&b); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(b.String(), "load (TestA):\n  line one\n  line two\n") {
+		t.Errorf("summary lacks the detail text:\n%s", b.String())
+	}
+	for _, u := range []string{"ms", "count", "per_s", "bytes", "percent"} {
+		doc := `{"version": 1, "packages": [{"path": "./p", "timeout": "1m"}], "scenarios": [{"id": "a",
+			"package": "./p", "test": "TestA", "covers": ["x"], "measurements": [{"name": "m", "unit": "` + u +
+			`", "max": 1, "bound": "b"}]}], "recipe": {"name": "r"}}`
+		if _, err := ParseManifest([]byte(doc)); err != nil {
+			t.Errorf("unit %s: %v", u, err)
 		}
 	}
 }

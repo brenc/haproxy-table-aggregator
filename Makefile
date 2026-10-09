@@ -42,7 +42,7 @@ GUARDED = bin=$(HAPROXY_ARTIFACTS)/$$v/haproxy; \
 
 .PHONY: check fmt fmt-check lint lint-ci test test-race fuzz-smoke vuln \
 	tidy-check tools-update haproxy haproxy-verify lab lab-smoke lab-test \
-	peerwire-captures qualify qualify-pinned compat
+	peerwire-captures qualify qualify-pinned compat load load-sweep
 
 check: fmt-check tidy-check lint lint-ci test-race vuln
 
@@ -170,6 +170,36 @@ compat:
 		$(GO) run ./cmd/htaqualify -go $(GO) \
 			-manifest internal/qualify/compat.json \
 			-out $(CURDIR)/artifacts/compat || rc=1; \
+	done; exit $$rc
+
+# Load qualification (docs/plans/18-load-qualification.md): the frozen
+# baseline recipe in internal/qualify/load.json (four nodes over mutual
+# TLS, 100000 keys and 10000 req/s per source, steady, churn, an
+# aggregator restart, decay, and expiry), run by the qualification
+# runner against each pinned build after the guard. Reports go to
+# artifacts/load/<UTC time>-haproxy-<version>/ (report.json, summary.txt,
+# records/ with the daemon's CPU profiles). About 20 minutes per build;
+# an explicit job, never part of lab-test or check. Exits nonzero if any
+# build fails its qualification. `make load HAPROXY_VERSIONS=3.4.6` runs
+# one build.
+load:
+	@rc=0; for v in $(HAPROXY_VERSIONS); do \
+		echo "load haproxy $$v"; $(GUARDED); \
+		HTA_HAPROXY=$$bin HTA_HAPROXY_SHA256=$$sha HTA_HAPROXY_GUARD="$$guard" \
+		$(GO) run ./cmd/htaqualify -go $(GO) -manifest internal/qualify/load.json \
+			-out $(CURDIR)/artifacts/load || rc=1; \
+	done; exit $$rc
+
+# The labelled rate sweep after the baseline (internal/qualify/
+# load-sweep.json): same lab and keys, increasing offered rates, to find
+# the measured saturation boundary on this host. Informational; about 10
+# minutes per build.
+load-sweep:
+	@rc=0; for v in $(HAPROXY_VERSIONS); do \
+		echo "load-sweep haproxy $$v"; $(GUARDED); \
+		HTA_HAPROXY=$$bin HTA_HAPROXY_SHA256=$$sha HTA_HAPROXY_GUARD="$$guard" \
+		$(GO) run ./cmd/htaqualify -go $(GO) -manifest internal/qualify/load-sweep.json \
+			-out $(CURDIR)/artifacts/load || rc=1; \
 	done; exit $$rc
 
 # Regenerates the committed peers-protocol capture fixtures (framing in

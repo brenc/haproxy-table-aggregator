@@ -146,6 +146,8 @@ func evaluate(j judgment, r *Report) {
 					Test: rec.Test, Name: "haproxy-" + n + ".cfg", SHA256: rec.Lab.Configs[n],
 				})
 			}
+		case rec.Kind == labtest.KindDetail && rec.Detail != nil:
+			r.Details = append(r.Details, Detail{Test: rec.Test, DetailRecord: *rec.Detail})
 		case rec.Kind == labtest.KindTraffic && rec.Lab != nil:
 			if t := rec.Lab.Traffic; t != nil {
 				r.Totals.Requests += t.Requests

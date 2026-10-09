@@ -89,3 +89,18 @@ func (l *Lab) unregisterTraffic() {
 // Traffic returns what lab clients have sent to this lab's listeners so
 // far, including after Close.
 func (l *Lab) Traffic() Traffic { return l.traffic.snapshot() }
+
+// AddTraffic counts requests and probes that a client other than Client
+// sent to this lab's listeners (the load generator's keep-alive
+// connections), so that the lab's traffic, and the qualification record
+// made from it, include them.
+func (l *Lab) AddTraffic(t Traffic) {
+	c := &l.traffic
+	c.requests.Add(t.Requests)
+	c.ok.Add(t.OK)
+	c.denied.Add(t.Denied)
+	c.other.Add(t.OtherStatus)
+	c.errors.Add(t.Errors)
+	c.probes.Add(t.Probes)
+	c.probeErrors.Add(t.ProbeErrors)
+}

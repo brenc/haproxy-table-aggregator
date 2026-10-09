@@ -140,3 +140,17 @@ func TestValidateNodeNames(t *testing.T) {
 		}
 	}
 }
+
+func TestParseTableHeaders(t *testing.T) {
+	ts, err := ParseTableHeaders("# table: lab_in, type: ipv6, size:300000, used:12\n" +
+		"# table: lab_out, type: ipv6, size:1024, used:0\n\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ts) != 2 || ts[0].Name != "lab_in" || ts[0].Size != 300000 || ts[0].Used != 12 || ts[1].Name != "lab_out" {
+		t.Fatalf("got %+v", ts)
+	}
+	if _, err := ParseTableHeaders("0x1: key=::1 use=0 exp=1 shard=0\n"); err == nil {
+		t.Error("entry line accepted as a header")
+	}
+}

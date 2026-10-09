@@ -2,6 +2,7 @@ package qualify
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -142,6 +143,13 @@ func Run(ctx context.Context, o Options) (*Report, error) {
 	}
 	env := childEnv(o.HAProxy, rec.HAProxyVersion, dirs["lab-runs"], dirs["records"], seed, runID)
 	env = append(env, labtest.EnvHAProxySHA256+"="+rec.HAProxySHA256)
+	if len(m.Recipe) > 0 {
+		var buf bytes.Buffer
+		if err = json.Compact(&buf, m.Recipe); err != nil {
+			return nil, fmt.Errorf("manifest recipe: %w", err)
+		}
+		env = append(env, labtest.EnvQualifyRecipe+"="+buf.String())
+	}
 	for i, p := range m.Packages {
 		var tests []string
 		for _, s := range m.Scenarios {
@@ -462,7 +470,9 @@ func readRecords(dir string) ([]labtest.Record, error) {
 			continue
 		}
 		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
+		// A load detail record (phase 18) carries every monitor reading
+		// and sample on one line.
+		sc.Buffer(make([]byte, 0, 64<<10), 64<<20)
 		for sc.Scan() {
 			var rec labtest.Record
 			if err := json.Unmarshal(sc.Bytes(), &rec); err != nil {

@@ -1,0 +1,107 @@
+{
+  "version": 1,
+  "seed": 18,
+  "race": false,
+  "packages": [
+    {
+      "path": "./cmd/htad",
+      "timeout": "30m"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "load-sweep",
+      "package": "./cmd/htad",
+      "test": "TestLiveLoadSweep",
+      "live": true,
+      "covers": [
+        "load-sweep"
+      ],
+      "measurements": [
+        {
+          "name": "sweep_highest_sustained",
+          "unit": "per_s",
+          "max": 1000000000000.0,
+          "bound": "labelled sweep, informational: highest offered rate per source sustained on this host"
+        },
+        {
+          "name": "sweep_highest_within_target",
+          "unit": "per_s",
+          "max": 1000000000000.0,
+          "bound": "labelled sweep, informational: highest sustained rate per source meeting the 250 ms p99 on this host"
+        }
+      ],
+      "description": "labelled rate sweep after the baseline (same lab, keys, and samples; rates per source in order, 20 s warm-up and 40 s sampled measurement each, stopping below 90% achieved): the measured saturation boundary on this host only"
+    }
+  ],
+  "coverage": [
+    "load-sweep"
+  ],
+  "acceptance": [
+    {
+      "id": "S1",
+      "text": "Labelled sweep ran to completion (informational boundary, not a qualification verdict).",
+      "scenarios": [
+        "load-sweep"
+      ]
+    },
+    {
+      "id": "S2",
+      "text": "Run integrity: the guarded binary, nothing skipped, nothing left behind.",
+      "checks": [
+        "verdicts",
+        "identity",
+        "cleanup"
+      ]
+    }
+  ],
+  "recipe": {
+    "name": "sweep-18",
+    "sources": [
+      "a",
+      "b",
+      "c",
+      "d"
+    ],
+    "tls": true,
+    "haproxy_threads": 1,
+    "active_keys": 100000,
+    "shared_keys": 50000,
+    "ipv4_every": 16,
+    "hot_every": 10,
+    "hot_percent": 80,
+    "period": "1m0s",
+    "source_expire": "10m0s",
+    "source_table_size": 300000,
+    "output_table_size": 600000,
+    "max_source_entries": 300000,
+    "max_published_keys": 600000,
+    "rate_per_source": 10000,
+    "connections_per_source": 16,
+    "min_achieved": 0.99,
+    "max_overrun": "1s",
+    "sync_timeout": "2m0s",
+    "sample": {
+      "interval": "250ms",
+      "probe_interval": "5ms",
+      "timeout": "5s",
+      "decay_every": 16,
+      "decay_poll": "100ms",
+      "probe_connections": 16,
+      "ipv4_every": 8
+    },
+    "latency_target": "250ms",
+    "sweep_rates_per_source": [
+      1000,
+      2500,
+      5000,
+      7500,
+      10000,
+      12500,
+      15000
+    ],
+    "sweep_warmup": "20s",
+    "sweep_measure": "40s",
+    "sweep_stop_below": 0.9
+  }
+}

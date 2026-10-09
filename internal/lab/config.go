@@ -168,6 +168,13 @@ type configParams struct {
 	ShmStats string
 	// Threads is the nbthread value; zero means 1.
 	Threads int
+	// OutSize is OutTable's size; empty means 1k.
+	OutSize string
+	// Direct answers the lab listener's requests with 200 after
+	// tracking, without the responder.
+	Direct bool
+	// MaxConn is the global maxconn; zero means 256.
+	MaxConn int
 }
 
 // The key expression is stored once in txn.lab_key and reused for tracking,
@@ -182,7 +189,7 @@ global
     localpeer {{.Node}}
 {{- end}}
     nbthread {{or .Threads 1}}
-    maxconn 256
+    maxconn {{or .MaxConn 256}}
     zero-warning
     stats socket {{.Socket}} mode 600 level admin
     stats timeout 10s
@@ -254,6 +261,11 @@ frontend lab
     http-after-response set-header {{.LookupHdr}} %[var(txn.lab_key),table_http_req_cnt({{.LabTable}})]
     http-after-response set-header {{.KeyHdr}} %[var(txn.lab_key)]
     http-after-response set-header {{.PIDHdr}} %[pid]
+{{- if .Direct}}
+    # Load mode: answer here once tracked; the responder is not in the
+    # measured path.
+    http-request return status 200 content-type text/plain string ok
+{{- end}}
     default_backend responder
 
 # Production-style listener: keys come from the source address only.
@@ -349,7 +361,7 @@ backend {{.SideTable}}
 
 # Output tables, written only by the aggregator over the peers protocol.
 backend {{.OutTable}}
-    stick-table type ipv6 size 1k expire {{.ExpireMS}} store gpt({{.OutSlots}}) peers agg
+    stick-table type ipv6 size {{or .OutSize "1k"}} expire {{.ExpireMS}} store gpt({{.OutSlots}}) peers agg
 
 backend {{.MetaTable}}
     stick-table type ipv6 size 16 expire {{.MetaExpMS}} store gpt({{.OutSlots}}) peers agg

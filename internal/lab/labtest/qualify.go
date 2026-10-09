@@ -26,6 +26,10 @@ const (
 	EnvQualifyDir = "HTA_QUALIFY_DIR"
 	// EnvQualifySeed is the run's random seed (a decimal uint64).
 	EnvQualifySeed = "HTA_QUALIFY_SEED"
+	// EnvQualifyRecipe carries the manifest's workload recipe (compact
+	// JSON) when the manifest has one (the load qualification). Tests
+	// that need it skip without it, so `make lab-test` never runs them.
+	EnvQualifyRecipe = "HTA_QUALIFY_RECIPE"
 )
 
 // DefaultSeed is the seed Seed returns when the runner sets none, so a
@@ -38,6 +42,7 @@ const (
 	KindLab         = "lab"
 	KindTraffic     = "traffic"
 	KindConfig      = "config"
+	KindDetail      = "detail"
 )
 
 // Measurement is one timing or count a test measured for qualification.
@@ -48,7 +53,8 @@ type Measurement struct {
 	// Name identifies what was measured, stable across runs, e.g.
 	// "authority_end_after_last_publication".
 	Name string `json:"name"`
-	// Value is the measured quantity in Unit ("ms" or "count"). For a
+	// Value is the measured quantity in Unit ("ms", "count", "per_s",
+	// "bytes", or "percent"; the manifest bounds each). For a
 	// detection interval it is an upper bound: the time from Start to
 	// the first decision that showed End.
 	Value float64 `json:"value"`
@@ -82,6 +88,16 @@ type Record struct {
 	Measurement *Measurement  `json:"measurement,omitempty"`
 	Lab         *LabRecord    `json:"lab,omitempty"`
 	Config      *ConfigRecord `json:"config,omitempty"`
+	Detail      *DetailRecord `json:"detail,omitempty"`
+}
+
+// DetailRecord is a test's structured result beyond its measurements
+// (the load qualification's phases, resources, and samples), carried
+// into the report as is, with a short human summary for summary.txt.
+type DetailRecord struct {
+	Name string          `json:"name"`
+	Text string          `json:"text,omitempty"`
+	Data json.RawMessage `json:"data"`
 }
 
 // LabRecord identifies one lab a test started: the HAProxy binary, each
@@ -152,6 +168,30 @@ func Measure(tb testing.TB, m Measurement) {
 }
 
 func num(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
+
+// Detail logs text and, under the qualification runner, records data
+// (marshalled to JSON) and text as the test's named detail for the run's
+// report.
+func Detail(tb testing.TB, name, text string, data any) {
+	tb.Helper()
+	b, err := json.Marshal(data)
+	if err != nil {
+		tb.Fatalf("detail %s: %v", name, err)
+	}
+	tb.Logf("detail %s:\n%s", name, text)
+	writeRecord(tb, Record{Kind: KindDetail, Detail: &DetailRecord{Name: name, Text: text, Data: b}})
+}
+
+// Recipe returns the manifest's workload recipe (EnvQualifyRecipe), or
+// skips the test when there is none.
+func Recipe(tb testing.TB) []byte {
+	tb.Helper()
+	v := os.Getenv(EnvQualifyRecipe)
+	if v == "" {
+		tb.Skipf("%s not set: load tests run only from a load manifest (make load)", EnvQualifyRecipe)
+	}
+	return []byte(v)
+}
 
 // Seed returns the run's random seed: EnvQualifySeed when set, else
 // DefaultSeed. Tests use it for every randomized choice they make, so a

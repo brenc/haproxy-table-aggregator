@@ -34,7 +34,10 @@ type Report struct {
 	Acceptance []AcceptanceCheck `json:"acceptance"`
 	Coverage   []CoverageCheck   `json:"coverage"`
 	Configs    []ConfigRecord    `json:"configs"`
-	Totals     Totals            `json:"totals"`
+	// Details are the tests' structured results beyond measurements
+	// (labtest.Detail), in record order.
+	Details []Detail `json:"details,omitempty"`
+	Totals  Totals   `json:"totals"`
 	// Violations lists every reason the run did not pass.
 	Violations []string `json:"violations"`
 }
@@ -154,6 +157,12 @@ type ConfigRecord struct {
 	Path   string `json:"path,omitempty"`
 }
 
+// Detail is one test's structured result (labtest.DetailRecord).
+type Detail struct {
+	Test string `json:"test"`
+	labtest.DetailRecord
+}
+
 // Totals summarizes the run.
 type Totals struct {
 	Scenarios     int            `json:"scenarios"`
@@ -202,6 +211,15 @@ func (r *Report) WriteSummary(w io.Writer) error {
 	fmt.Fprintln(&b, "measurements (worst recorded / bound):")
 	for _, m := range worst(r.Scenarios) {
 		fmt.Fprintf(&b, "  %-44s %10s / %-8s %s n=%d\n", m.name, num(m.worst), num(m.bound), m.unit, m.n)
+	}
+	for _, d := range r.Details {
+		fmt.Fprintf(&b, "%s (%s):\n", d.Name, d.Test)
+		for l := range strings.Lines(d.Text) {
+			fmt.Fprintf(&b, "  %s", l)
+		}
+		if !strings.HasSuffix(d.Text, "\n") {
+			fmt.Fprintln(&b)
+		}
 	}
 	fmt.Fprintf(&b, "traffic: %d lab requests (%d errors), %d probes, %d labs\n", r.Totals.Requests,
 		r.Totals.RequestErrors, r.Totals.Probes, r.Totals.Labs)

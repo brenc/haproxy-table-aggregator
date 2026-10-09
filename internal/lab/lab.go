@@ -118,6 +118,22 @@ type Options struct {
 	// the default for every other lab test, which keeps their timing
 	// and per-request ordering independent of thread scheduling.
 	Threads int
+	// TableExpire, when positive, is the expire of the input tables and
+	// the aggregate output table instead of ExpiryFactor periods
+	// (whole milliseconds; the load qualification's 10 minutes).
+	TableExpire time.Duration
+	// OutputTableSize, when positive, is the size of OutputTable
+	// (default 1k entries).
+	OutputTableSize int
+	// DirectReturn makes the lab listener answer 200 itself once it
+	// tracked the request, instead of forwarding it to the responder:
+	// the load generator's requests then cost HAProxy and the
+	// generator only, and the responder (which remembers every request
+	// ID) is not in the measured path. The tracking and lookup rules
+	// are unchanged; responses carry no request ID.
+	DirectReturn bool
+	// MaxConn is every node's global maxconn; zero means 256.
+	MaxConn int
 }
 
 // MaxThreads bounds Options.Threads: enough to exercise HAProxy's
@@ -279,6 +295,11 @@ func Start(ctx context.Context, opts Options) (_ *Lab, err error) {
 	}
 	if opts.Threads < 0 || opts.Threads > MaxThreads {
 		return nil, fmt.Errorf("lab: %d threads, want 0 to %d", opts.Threads, MaxThreads)
+	}
+	if opts.TableExpire < 0 || opts.TableExpire%time.Millisecond != 0 || opts.OutputTableSize < 0 ||
+		opts.LabTableSize < 0 || opts.MaxConn < 0 {
+		return nil, fmt.Errorf("lab: table expire %v, output size %d, lab size %d, maxconn %d: want whole "+
+			"milliseconds and non-negative sizes", opts.TableExpire, opts.OutputTableSize, opts.LabTableSize, opts.MaxConn)
 	}
 	nodes := opts.Nodes
 	if len(nodes) == 0 {
@@ -525,9 +546,16 @@ func (l *Lab) startNode(ctx context.Context, haproxy, name string, opts Options,
 		}
 	}
 
-	labSize := "1k"
+	labSize, outSize := "1k", "1k"
 	if opts.LabTableSize > 0 {
 		labSize = strconv.Itoa(opts.LabTableSize)
+	}
+	if opts.OutputTableSize > 0 {
+		outSize = strconv.Itoa(opts.OutputTableSize)
+	}
+	expire := ExpiryFactor * l.Period
+	if opts.TableExpire > 0 {
+		expire = opts.TableExpire
 	}
 	cfg, err := renderConfig(configParams{
 		Node:         name,
@@ -537,8 +565,11 @@ func (l *Lab) startNode(ctx context.Context, haproxy, name string, opts Options,
 		ProxyBind:    proxyBind,
 		Responder:    l.Responder.Addr(),
 		PeriodMS:     millis(l.Period),
-		ExpireMS:     millis(ExpiryFactor * l.Period),
+		ExpireMS:     millis(expire),
 		LabSize:      labSize,
+		OutSize:      outSize,
+		Direct:       opts.DirectReturn,
+		MaxConn:      opts.MaxConn,
 		LabTable:     LabTable,
 		ProdTable:    ProdTable,
 		ProxyTable:   ProxyTable,

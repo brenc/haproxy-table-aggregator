@@ -1,0 +1,315 @@
+{
+  "version": 1,
+  "seed": 18,
+  "race": false,
+  "packages": [
+    {
+      "path": "./cmd/htad",
+      "timeout": "40m"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "load-baseline",
+      "package": "./cmd/htad",
+      "test": "TestLiveLoad",
+      "live": true,
+      "covers": [
+        "load-baseline"
+      ],
+      "measurements": [
+        {
+          "name": "steady_achieved",
+          "unit": "percent",
+          "max": 100,
+          "bound": "frozen recipe: at least 99% of the offered schedule answered 200 (min_achieved); less is a generator or system shortfall",
+          "min": 99
+        },
+        {
+          "name": "steady_schedule_overrun",
+          "unit": "ms",
+          "max": 1000,
+          "bound": "frozen recipe: the last answer at most 1 s after the schedule's end (max_overrun)"
+        },
+        {
+          "name": "steady_accepted_http_per_s",
+          "unit": "per_s",
+          "max": 1000000000000.0,
+          "bound": "informational: recorded for the report, not judged"
+        },
+        {
+          "name": "steady_wire_updates_per_s",
+          "unit": "per_s",
+          "max": 1000000000000.0,
+          "bound": "informational: recorded for the report, not judged"
+        },
+        {
+          "name": "steady_output_updates_per_s",
+          "unit": "per_s",
+          "max": 1000000000000.0,
+          "bound": "informational: recorded for the report, not judged"
+        },
+        {
+          "name": "steady_daemon_cpu",
+          "unit": "percent",
+          "max": 1000000000000.0,
+          "bound": "informational: recorded for the report, not judged"
+        },
+        {
+          "name": "steady_max_publication_lag",
+          "unit": "ms",
+          "max": 1000000000000.0,
+          "bound": "informational: recorded for the report, not judged"
+        },
+        {
+          "name": "steady_max_output_queue",
+          "unit": "bytes",
+          "max": 1000000000000.0,
+          "bound": "informational: recorded for the report, not judged"
+        },
+        {
+          "name": "steady_propagation_p99",
+          "unit": "ms",
+          "max": 250,
+          "bound": "contract: healthy update propagation p99 at most 250 ms under the declared benchmark"
+        },
+        {
+          "name": "steady_propagation_timeouts",
+          "unit": "count",
+          "max": 0,
+          "bound": "timeouts are reported, never dropped (none allowed in a healthy run)"
+        },
+        {
+          "name": "steady_propagation_authority_loss",
+          "unit": "count",
+          "max": 0,
+          "bound": "authority loss is reported, never excluded (none allowed in a healthy run)"
+        },
+        {
+          "name": "steady_propagation_wrong",
+          "unit": "count",
+          "max": 0,
+          "bound": "correctness: every node reads exactly the oracle's aggregate (1)"
+        },
+        {
+          "name": "churn_achieved",
+          "unit": "percent",
+          "max": 100,
+          "bound": "frozen recipe: at least 99% of the offered schedule answered 200 (min_achieved); less is a generator or system shortfall",
+          "min": 99
+        },
+        {
+          "name": "churn_schedule_overrun",
+          "unit": "ms",
+          "max": 1000,
+          "bound": "frozen recipe: the last answer at most 1 s after the schedule's end (max_overrun)"
+        },
+        {
+          "name": "churn_accepted_http_per_s",
+          "unit": "per_s",
+          "max": 1000000000000.0,
+          "bound": "informational: recorded for the report, not judged"
+        },
+        {
+          "name": "churn_wire_updates_per_s",
+          "unit": "per_s",
+          "max": 1000000000000.0,
+          "bound": "informational: recorded for the report, not judged"
+        },
+        {
+          "name": "churn_output_updates_per_s",
+          "unit": "per_s",
+          "max": 1000000000000.0,
+          "bound": "informational: recorded for the report, not judged"
+        },
+        {
+          "name": "churn_daemon_cpu",
+          "unit": "percent",
+          "max": 1000000000000.0,
+          "bound": "informational: recorded for the report, not judged"
+        },
+        {
+          "name": "churn_max_publication_lag",
+          "unit": "ms",
+          "max": 1000000000000.0,
+          "bound": "informational: recorded for the report, not judged"
+        },
+        {
+          "name": "churn_max_output_queue",
+          "unit": "bytes",
+          "max": 1000000000000.0,
+          "bound": "informational: recorded for the report, not judged"
+        },
+        {
+          "name": "churn_propagation_p99",
+          "unit": "ms",
+          "max": 250,
+          "bound": "contract: healthy update propagation p99 at most 250 ms under the declared benchmark"
+        },
+        {
+          "name": "churn_propagation_timeouts",
+          "unit": "count",
+          "max": 0,
+          "bound": "timeouts are reported, never dropped (none allowed in a healthy run)"
+        },
+        {
+          "name": "churn_propagation_authority_loss",
+          "unit": "count",
+          "max": 0,
+          "bound": "authority loss is reported, never excluded (none allowed in a healthy run)"
+        },
+        {
+          "name": "churn_propagation_wrong",
+          "unit": "count",
+          "max": 0,
+          "bound": "correctness: every node reads exactly the oracle's aggregate (1)"
+        },
+        {
+          "name": "decay_zero_lag",
+          "unit": "ms",
+          "max": 350,
+          "bound": "contract target 250 ms plus the 100 ms source poll resolution: a decayed rate reaches every node"
+        },
+        {
+          "name": "decay_timeouts",
+          "unit": "count",
+          "max": 0,
+          "bound": "zeros are observed, never dropped"
+        },
+        {
+          "name": "daemon_peak_rss",
+          "unit": "bytes",
+          "max": 2147483648,
+          "bound": "declared bound from the caps: phase 14 per-entry costs at 4 x 300000 entries and 600000 keys, doubled for GC headroom, plus 4 x 64 MiB hard output queues, rounded up to 2 GiB"
+        },
+        {
+          "name": "daemon_steady_rss",
+          "unit": "bytes",
+          "max": 2147483648,
+          "bound": "same declared 2 GiB bound"
+        },
+        {
+          "name": "daemon_post_expiry_rss",
+          "unit": "bytes",
+          "max": 2147483648,
+          "bound": "same declared 2 GiB bound (post-expiry retention is reported)"
+        },
+        {
+          "name": "post_expiry_entries",
+          "unit": "count",
+          "max": 0,
+          "bound": "every entry expires: no retained state after the source expiry"
+        },
+        {
+          "name": "restart_authority_end",
+          "unit": "ms",
+          "max": 2000,
+          "bound": "contract: authority expires locally within 2 s of publication stopping",
+          "count": 4
+        },
+        {
+          "name": "restart_recovery",
+          "unit": "ms",
+          "max": 60000,
+          "bound": "frozen recipe: recovery_timeout (regression guard; not a contract number)"
+        },
+        {
+          "name": "restart_leased_while_not_ready",
+          "unit": "count",
+          "max": 0,
+          "bound": "readiness rule: no authority while any source is not ready"
+        },
+        {
+          "name": "restart_sentinel_excess",
+          "unit": "count",
+          "max": 1,
+          "bound": "no replay inflation: published within 1 of the sources' own rates (phase 16 replay_rate_excess rule)"
+        },
+        {
+          "name": "retained_entries_mismatch",
+          "unit": "count",
+          "max": 0,
+          "bound": "the daemon retains exactly HAProxy's own entries per source"
+        },
+        {
+          "name": "replay_load_excess_beyond_tolerance",
+          "unit": "count",
+          "max": 0,
+          "bound": "no replay inflation: published load-key rates within 1 + ceil(sources' sum x 1 s / period) of the sources' own rates after the restart (decay between readings; a doubled contribution exceeds it by the contribution)"
+        }
+      ],
+      "description": "frozen phase 18 baseline: four stock HAProxy sources over mutual TLS, 100000 live keys each, 10000 req/s/source offered; warm-up, steady, churn, an aggregator SIGKILL and restart under load at populated cardinality, oracle checks, decay and expiry"
+    }
+  ],
+  "coverage": [
+    "load-baseline"
+  ],
+  "acceptance": [
+    {
+      "id": "L1",
+      "text": "Frozen baseline: offered load achieved, propagation p99 within 250 ms with timeouts and authority loss counted, correctness, bounded memory, restart recovery without replay inflation.",
+      "scenarios": [
+        "load-baseline"
+      ]
+    },
+    {
+      "id": "L2",
+      "text": "Run integrity: the guarded binary, nothing skipped, nothing left behind.",
+      "checks": [
+        "verdicts",
+        "identity",
+        "cleanup"
+      ]
+    }
+  ],
+  "recipe": {
+    "name": "baseline-18",
+    "sources": [
+      "a",
+      "b",
+      "c",
+      "d"
+    ],
+    "tls": true,
+    "haproxy_threads": 1,
+    "active_keys": 100000,
+    "shared_keys": 50000,
+    "ipv4_every": 16,
+    "hot_every": 10,
+    "hot_percent": 80,
+    "period": "1m0s",
+    "source_expire": "10m0s",
+    "source_table_size": 300000,
+    "output_table_size": 600000,
+    "max_source_entries": 300000,
+    "max_published_keys": 600000,
+    "rate_per_source": 10000,
+    "connections_per_source": 16,
+    "min_achieved": 0.99,
+    "max_overrun": "1s",
+    "sync_timeout": "2m0s",
+    "warmup": "1m0s",
+    "steady": "2m0s",
+    "churn": "2m0s",
+    "churn_per_source": 1000,
+    "churn_stride": 7919,
+    "sample": {
+      "interval": "250ms",
+      "probe_interval": "5ms",
+      "timeout": "5s",
+      "decay_every": 16,
+      "decay_poll": "100ms",
+      "probe_connections": 16,
+      "ipv4_every": 8
+    },
+    "restart": {
+      "after": "30s",
+      "phase": "1m30s",
+      "recovery_timeout": "1m0s",
+      "sentinels": 8
+    },
+    "decay_wait": "2m10s",
+    "expiry_timeout": "11m0s",
+    "latency_target": "250ms"
+  }
+}

@@ -49,6 +49,11 @@ type Manifest struct {
 	// Acceptance maps the phase's acceptance items to scenarios and
 	// runner checks.
 	Acceptance []Acceptance `json:"acceptance"`
+	// Recipe, when set, is a workload description (a JSON object) the
+	// tests receive verbatim, compacted, in labtest.EnvQualifyRecipe:
+	// the load qualification freezes its workload here, so the
+	// manifest's SHA-256 covers it.
+	Recipe json.RawMessage `json:"recipe,omitempty"`
 }
 
 // Package is one Go package of the run.
@@ -93,7 +98,7 @@ type Scenario struct {
 type MeasureSpec struct {
 	// Name matches labtest.Measurement.Name.
 	Name string `json:"name"`
-	// Unit must match the recorded unit ("ms" or "count").
+	// Unit must match the recorded unit (one of Units).
 	Unit string `json:"unit"`
 	// Max is the bound every recorded value must not exceed.
 	Max float64 `json:"max"`
@@ -118,6 +123,10 @@ type Acceptance struct {
 	// and "cleanup" (no owned process or file left after any package).
 	Checks []string `json:"checks,omitempty"`
 }
+
+// Units are the measurement units a manifest may bound: milliseconds,
+// counts, events per second, bytes, and percentages.
+var Units = []string{"ms", "count", "per_s", "bytes", "percent"}
 
 // Runner-level checks an Acceptance item may require.
 const (
@@ -196,10 +205,16 @@ func (m *Manifest) validate() error {
 			covered[c] = true
 		}
 		for _, ms := range s.Measurements {
-			if ms.Name == "" || (ms.Unit != "ms" && ms.Unit != "count") || ms.Bound == "" {
-				errs = append(errs, fmt.Errorf("scenario %s: measurement %+v needs a name, unit ms or count, "+
-					"and the bound's source", s.ID, ms))
+			if ms.Name == "" || !slices.Contains(Units, ms.Unit) || ms.Bound == "" {
+				errs = append(errs, fmt.Errorf("scenario %s: measurement %+v needs a name, a unit (%s), "+
+					"and the bound's source", s.ID, ms, strings.Join(Units, ", ")))
 			}
+		}
+	}
+	if len(m.Recipe) > 0 {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(m.Recipe, &obj); err != nil {
+			errs = append(errs, fmt.Errorf("recipe: not a JSON object: %w", err))
 		}
 	}
 	for _, c := range m.Coverage {

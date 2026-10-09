@@ -32,6 +32,26 @@ func TestCompatManifest(t *testing.T) {
 	checkManifestTests(t, b)
 }
 
+// TestLoadManifests checks the load qualification's manifests
+// (docs/plans/18-load-qualification.md, `make load`, `make load-sweep`).
+// Their recipes are checked by package load.
+func TestLoadManifests(t *testing.T) {
+	for _, name := range []string{"load.json", "load-sweep.json"} {
+		b, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkManifestTests(t, b)
+		m, err := qualify.ParseManifest(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(m.Recipe) == 0 {
+			t.Errorf("%s: no recipe", name)
+		}
+	}
+}
+
 // checkManifestTests parses a manifest and requires every scenario's test
 // function to exist in its package.
 func checkManifestTests(t *testing.T, manifest []byte) {
