@@ -6,7 +6,12 @@
 GO ?= go
 GOLANGCI_LINT = $(GO) tool -modfile=tools/golangci-lint.mod golangci-lint
 GOVULNCHECK = $(GO) tool -modfile=tools/govulncheck.mod govulncheck
-DPRINT = node_modules/.bin/dprint
+ACTIONLINT = $(GO) tool -modfile=tools/actionlint.mod actionlint
+# dprint's launcher may be a Node script or the native binary, depending
+# on how bun installed it; `bun run --bun` runs either without Node, so bun
+# stays the one non-Go prerequisite.
+DPRINT_BIN = node_modules/.bin/dprint
+DPRINT = bun run --bun dprint
 
 # Per-target budget for the bounded fuzz smoke; long fuzzing is manual.
 # FUZZMINIMIZETIME caps how long each newly interesting input is minimized,
@@ -16,30 +21,51 @@ FUZZMINIMIZETIME ?= 1s
 
 # Local lab (docs/plans/01-local-lab.md). HAPROXY_BIN may be any stock
 # haproxy; the default is the pinned build from `make haproxy`.
+# HAPROXY_ARTIFACTS is where `make haproxy` builds the pinned releases and
+# where the upstream matrix targets take them from; scripts/ci/run.sh
+# points it at artifacts/ci/haproxy for the reference builds.
 HAPROXY_VERSIONS ?= 3.4.6 3.2.25
-HAPROXY_BIN ?= artifacts/haproxy/3.4.6/haproxy
+HAPROXY_ARTIFACTS ?= $(CURDIR)/artifacts/haproxy
+export HAPROXY_ARTIFACTS
+HAPROXY_BIN ?= $(HAPROXY_ARTIFACTS)/3.4.6/haproxy
 LAB_RECORD_DIR = $(CURDIR)/artifacts/lab-runs
 
-.PHONY: check fmt fmt-check lint test test-race fuzz-smoke vuln tidy-check \
-	tools-update haproxy lab lab-smoke lab-test peerwire-captures qualify \
-	qualify-pinned
+# The upstream matrix (lab-test, compat, qualify-pinned,
+# peerwire-captures) runs a version only after scripts/verify-haproxy.sh
+# accepts its binary, and pins every lab of that run to the accepted
+# digest (HTA_HAPROXY_SHA256), so a patched or swapped binary cannot
+# enter it. Shell fragment: sets bin, guard (the verdict line), and sha
+# for version $$v; the qualification runner records the verdict.
+GUARDED = bin=$(HAPROXY_ARTIFACTS)/$$v/haproxy; \
+	guard=$$(scripts/verify-haproxy.sh $$v) || exit 1; \
+	echo "guard: $$guard"; sha=$$(echo "$$guard" | cut -d' ' -f2)
 
-check: fmt-check tidy-check lint test-race vuln
+.PHONY: check fmt fmt-check lint lint-ci test test-race fuzz-smoke vuln \
+	tidy-check tools-update haproxy haproxy-verify lab lab-smoke lab-test \
+	peerwire-captures qualify qualify-pinned compat
 
-fmt: $(DPRINT)
+check: fmt-check tidy-check lint lint-ci test-race vuln
+
+fmt: $(DPRINT_BIN)
 	$(GOLANGCI_LINT) fmt
 	$(DPRINT) fmt
 
-fmt-check: $(DPRINT)
+fmt-check: $(DPRINT_BIN)
 	$(GOLANGCI_LINT) fmt --diff
 	$(DPRINT) check
 
-$(DPRINT): package.json bun.lock
+$(DPRINT_BIN): package.json bun.lock
 	bun install --frozen-lockfile
 	@touch $@
 
 lint:
 	$(GOLANGCI_LINT) run
+
+# Validates the CI workflows (and, when shellcheck is on PATH, as in the
+# CI image, their shell steps). This is configuration validation only; it
+# is not evidence that a remote run happened.
+lint-ci:
+	$(ACTIONLINT) $(wildcard .github/workflows/*.yml .github/workflows/*.yaml)
 
 test:
 	$(GO) test ./...
@@ -50,7 +76,7 @@ test-race:
 # Runs every Fuzz target once for FUZZTIME. Go only fuzzes one target per
 # invocation, hence the loop.
 fuzz-smoke:
-	@set -e; for pkg in $$($(GO) list ./...); do \
+	@set -e; pkgs=$$($(GO) list ./...); for pkg in $$pkgs; do \
 		list=$$($(GO) test -list '^Fuzz' $$pkg) || exit 1; \
 		for fn in $$(echo "$$list" | grep '^Fuzz' || true); do \
 			echo "fuzz $$pkg $$fn"; \
@@ -75,10 +101,17 @@ tools-update:
 		github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
 	cd tools && $(GO) get -tool -modfile=govulncheck.mod \
 		golang.org/x/vuln/cmd/govulncheck@latest
+	cd tools && $(GO) get -tool -modfile=actionlint.mod \
+		github.com/rhysd/actionlint/cmd/actionlint@latest
 
-# Builds the pinned stock HAProxy releases into artifacts/haproxy.
+# Builds the pinned stock HAProxy releases into $(HAPROXY_ARTIFACTS).
 haproxy:
 	scripts/build-haproxy.sh $(HAPROXY_VERSIONS)
+
+# Refuses any binary in $(HAPROXY_ARTIFACTS) that is not a stock build of
+# a pinned release (scripts/verify-haproxy.sh).
+haproxy-verify:
+	scripts/verify-haproxy.sh $(HAPROXY_VERSIONS)
 
 # Starts the two-node lab and tears it down on Ctrl-C.
 lab:
@@ -97,8 +130,8 @@ lab-smoke:
 # the daemon's live session tests in internal/sources and cmd/htad.
 lab-test:
 	@set -e; for v in $(HAPROXY_VERSIONS); do \
-		echo "lab-test haproxy $$v"; \
-		HTA_HAPROXY=$(CURDIR)/artifacts/haproxy/$$v/haproxy \
+		echo "lab-test haproxy $$v"; $(GUARDED); \
+		HTA_HAPROXY=$$bin HTA_HAPROXY_SHA256=$$sha HTA_HAPROXY_GUARD="$$guard" \
 		HTA_HAPROXY_VERSION=$$v HTA_LAB_RECORD_DIR=$(LAB_RECORD_DIR) \
 		$(GO) test -race -count=1 -timeout 15m -v ./internal/... ./cmd/...; \
 	done
@@ -116,10 +149,27 @@ qualify:
 # any of them fails.
 qualify-pinned:
 	@rc=0; for v in $(HAPROXY_VERSIONS); do \
-		echo "qualify haproxy $$v"; \
-		HTA_HAPROXY=$(CURDIR)/artifacts/haproxy/$$v/haproxy \
+		echo "qualify haproxy $$v"; $(GUARDED); \
+		HTA_HAPROXY=$$bin HTA_HAPROXY_SHA256=$$sha HTA_HAPROXY_GUARD="$$guard" \
 		$(GO) run ./cmd/htaqualify -go $(GO) \
 			-out $(CURDIR)/artifacts/qualify || rc=1; \
+	done; exit $$rc
+
+# Upstream compatibility suite (docs/plans/17-compatibility-ci.md): for
+# each pinned version, the guard, then the required contracts listed in
+# internal/qualify/compat.json (plaintext loopback, mutual TLS, the
+# multithreaded reload smoke, single-section reload continuity, and the
+# known upstream defect U1 reproducing as documented), judged by the
+# qualification runner: any failure, skip, or leftover fails. Each
+# version gets its own report under artifacts/compat. Exits nonzero if
+# any version fails.
+compat:
+	@rc=0; for v in $(HAPROXY_VERSIONS); do \
+		echo "compat haproxy $$v"; $(GUARDED); \
+		HTA_HAPROXY=$$bin HTA_HAPROXY_SHA256=$$sha HTA_HAPROXY_GUARD="$$guard" \
+		$(GO) run ./cmd/htaqualify -go $(GO) \
+			-manifest internal/qualify/compat.json \
+			-out $(CURDIR)/artifacts/compat || rc=1; \
 	done; exit $$rc
 
 # Regenerates the committed peers-protocol capture fixtures (framing in
@@ -128,8 +178,8 @@ qualify-pinned:
 # and time-dependent counter fields (ages, remaining lifetimes).
 peerwire-captures:
 	@set -e; for v in $(HAPROXY_VERSIONS); do \
-		echo "peerwire-captures haproxy $$v"; \
-		HTA_HAPROXY=$(CURDIR)/artifacts/haproxy/$$v/haproxy \
+		echo "peerwire-captures haproxy $$v"; $(GUARDED); \
+		HTA_HAPROXY=$$bin HTA_HAPROXY_SHA256=$$sha HTA_HAPROXY_GUARD="$$guard" \
 		HTA_HAPROXY_VERSION=$$v HTA_LAB_RECORD_DIR=$(LAB_RECORD_DIR) \
 		HTA_PEERWIRE_CAPTURE_DIR=$(CURDIR)/internal/peerwire/testdata/captures \
 		HTA_PEERMSG_CAPTURE_DIR=$(CURDIR)/internal/peermsg/testdata/captures \

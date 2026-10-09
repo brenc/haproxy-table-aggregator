@@ -248,6 +248,22 @@ decision. Local reproduction does not authorize publishing an upstream report.
     resync timeout starts the new worker's counters from zero (and the
     late teach is not pushed to remote peers). The daemon detects it as
     lost history.
+  - U4 (found in phase 17, both 3.4.6 and 3.2.25, nbthread > 1 only):
+    a teach answering a resync request can leave out an existing entry
+    that another thread updates while the teach runs. The pending-updates
+    tasklet (`stktable_add_pend_updates`) re-keys the entry beyond the
+    teach's origin, under the update write lock, between the teacher's
+    read-locked lookups; when that lands after stage 1 has completed and
+    before stage 2 reaches the old ID, HAProxy sends "finished" without
+    the entry and pushes it as an ordinary update after the learner
+    confirms the resync. The daemon reads "finished" as a complete
+    snapshot, so it reports the entry absent (lost history) and keeps the
+    source degraded for about two periods; counts stay exact. In the run
+    that found it, the omitted key (the traffic key) is inferred, not
+    observed. Smallest reproduction and frequencies:
+    `TestLiveTeachUnderUpdates` (`internal/peersession`,
+    `HTA_TEACH_REPRO=1`) and the U4 record in
+    [phase 17](17-compatibility-ci.md#what-is-and-is-not-supported).
 - Decisions or deviations:
   - Reloads use the stock master-worker path; `-sf` remains for the
     phase 06 tests, which now run in both styles.

@@ -60,3 +60,8 @@ formatters:
     goimports:
       local-prefixes:
         - github.com/brenc/haproxy-table-aggregator
+  exclusions:
+    # Build and run outputs (HAProxy and AWS-LC source trees among them),
+    # never project code.
+    paths:
+      - ^artifacts/

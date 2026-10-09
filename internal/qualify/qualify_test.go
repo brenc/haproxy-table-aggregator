@@ -19,7 +19,24 @@ import (
 // every scenario names a test that exists in its package, so a renamed
 // test fails here before a qualification run reports it missing.
 func TestDefaultManifest(t *testing.T) {
-	m, err := qualify.ParseManifest(qualify.DefaultManifest)
+	checkManifestTests(t, qualify.DefaultManifest)
+}
+
+// TestCompatManifest checks the upstream compatibility suite's manifest
+// (docs/plans/17-compatibility-ci.md, `make compat`) the same way.
+func TestCompatManifest(t *testing.T) {
+	b, err := os.ReadFile("compat.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkManifestTests(t, b)
+}
+
+// checkManifestTests parses a manifest and requires every scenario's test
+// function to exist in its package.
+func checkManifestTests(t *testing.T, manifest []byte) {
+	t.Helper()
+	m, err := qualify.ParseManifest(manifest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,4 +160,23 @@ func goCommand(t *testing.T) string {
 		t.Fatalf("no go command to build the self-test package: %v", err)
 	}
 	return p
+}
+
+// TestSummaryGuard checks that the summary says whether the binary came
+// through the guard, and which kind of build the guard accepted.
+func TestSummaryGuard(t *testing.T) {
+	for guard, want := range map[string]string{
+		"3.4.6 73ef reference build (/work/artifacts/ci/haproxy/3.4.6)": "  guard: 3.4.6 73ef reference build",
+		"": "  guard: none (not run through scripts/verify-haproxy.sh",
+	} {
+		r := &qualify.Report{}
+		r.Identity.HAProxy.Guard = guard
+		var sb strings.Builder
+		if err := r.WriteSummary(&sb); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(sb.String(), want) {
+			t.Errorf("guard %q: summary lacks %q:\n%s", guard, want, sb.String())
+		}
+	}
 }

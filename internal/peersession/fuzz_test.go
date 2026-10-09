@@ -237,18 +237,31 @@ func echoes(input []byte) map[ackKey]bool {
 
 // checkAcks decodes what the session sent and requires every
 // acknowledgement to name a table and update the sink accepted together.
+// The output can exceed the decoder's buffered-input limit (many acks), so
+// it is fed as the decoder frees room, as a session reads it.
 func checkAcks(t *testing.T, out []byte, accepted map[ackKey]bool) {
 	t.Helper()
 	d, err := peerwire.NewDecoder(peerwire.DefaultLimits())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Feed(out[min(len(out), 4):]); err != nil { // skip "200\n"
-		t.Fatal(err)
-	}
-	d.CloseInput()
+	rest := out[min(len(out), 4):] // skip "200\n"
 	for {
+		if n := min(len(rest), d.Free()); n > 0 {
+			if err := d.Feed(rest[:n]); err != nil {
+				t.Fatal(err)
+			}
+			rest = rest[n:]
+			if len(rest) == 0 {
+				d.CloseInput()
+			}
+		} else if len(rest) == 0 {
+			d.CloseInput()
+		}
 		fr, err := d.NextFrame()
+		if errors.Is(err, peerwire.ErrNeedMore) && len(rest) > 0 && d.Free() > 0 {
+			continue
+		}
 		if err != nil {
 			return
 		}

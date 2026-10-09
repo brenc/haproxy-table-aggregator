@@ -112,6 +112,10 @@ func TestCloseStopsNodes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := labtest.CheckBinary(l.Record); err != nil {
+		_ = l.Close()
+		t.Fatal(err)
+	}
 	st := labState(l)
 	if len(st.PIDs) != len(lab.DefaultNodes) || len(leftovers(st)) != len(st.PIDs)+len(st.Addrs)+len(st.Sockets) {
 		_ = l.Close()
@@ -314,6 +318,10 @@ func TestCustomCloseStops(t *testing.T) {
 		},
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := labtest.CheckBinary(c.Record); err != nil {
+		_ = c.Close()
 		t.Fatal(err)
 	}
 	st := childState{

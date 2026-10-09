@@ -4,10 +4,10 @@
 #
 # Usage: scripts/build-haproxy.sh [VERSION...]   (default: every pinned one)
 #
-# Every archive is downloaded once, verified against the SHA-256 pinned
-# below (HAProxy digests match haproxy.org's published .sha256 files), and
-# re-verified on reuse. No patches are applied and EXTRAVERSION is not set:
-# the binaries are stock upstream. AWS-LC is built once and shared by every
+# Every archive is downloaded once, verified against the SHA-256 pinned in
+# scripts/haproxy-pins.sh (HAProxy digests match haproxy.org's published
+# .sha256 files), and re-verified on reuse. No patches are applied and
+# EXTRAVERSION is not set: the binaries are stock upstream. AWS-LC is built once and shared by every
 # HAProxy build. Results land in $HAPROXY_ARTIFACTS (default
 # artifacts/haproxy):
 #
@@ -31,15 +31,9 @@
 
 set -euo pipefail
 
-declare -A HAPROXY_SHA256=(
-	[3.4.6]=791e1815f8af6e8b850a227a9a0a190f3d3478c9e8d38a0f51c98b7f4bfe368b
-	[3.2.25]=d59a68d0daef7b5c596b019b742089788ff1748513ef96e71fe7b3943577866e
-)
-DEFAULT_VERSIONS=(3.4.6 3.2.25)
-AWSLC_VERSION=5.11.0
-AWSLC_SHA256=8cb24c6e6be1fa7ff05075c4560ca8b537a7ef48f9e6f465af4ea455794d74f4
-
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=scripts/haproxy-pins.sh
+. "$root/scripts/haproxy-pins.sh"
 out_root=${HAPROXY_ARTIFACTS:-$root/artifacts/haproxy}
 mkdir -p "$out_root"
 out_root=$(cd "$out_root" && pwd)
@@ -184,6 +178,12 @@ build_haproxy() {
 		echo "perl: $(perl -e 'print $^V')"
 		echo "go: $go_version"
 		echo "host: $(uname -srm)"
+		if [[ ${HTA_REFERENCE_BUILD:-} == 1 && -f /etc/hta-ci-packages.txt ]]; then
+			echo "build_env: reference (scripts/ci/Dockerfile sha256 $(sha256sum "$root/scripts/ci/Dockerfile" | cut -d' ' -f1))"
+			echo "build_env_packages_sha256: $(sha256sum /etc/hta-ci-packages.txt | cut -d' ' -f1)"
+		else
+			echo "build_env: host"
+		fi
 		echo "binary_sha256: $(sha256sum "$dest/haproxy" | cut -d' ' -f1)"
 		echo "built_at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	} >"$dest/build-info.txt"

@@ -42,6 +42,14 @@ type Options struct {
 	ManifestName string
 	// HAProxy is the absolute path of the stock haproxy under test.
 	HAProxy string
+	// SHA256, when set, is the digest HAProxy must have; Run refuses any
+	// other binary (the upstream matrix sets it to the digest
+	// scripts/verify-haproxy.sh accepted).
+	SHA256 string
+	// Guard, when set, is scripts/verify-haproxy.sh's verdict line for
+	// HAProxy; it is recorded in the report, and Run refuses it unless
+	// its digest is the binary's.
+	Guard string
 	// OutDir receives one run directory per run.
 	OutDir string
 	// RepoDir is the module root the package paths are relative to.
@@ -86,6 +94,12 @@ func Run(ctx context.Context, o Options) (*Report, error) {
 	if built := rec.BuildInfoSHA256(); built != "" && built != rec.HAProxySHA256 {
 		return nil, fmt.Errorf("haproxy sha256 %s differs from its build-info.txt %s", rec.HAProxySHA256, built)
 	}
+	if o.SHA256 != "" && o.SHA256 != rec.HAProxySHA256 {
+		return nil, fmt.Errorf("haproxy sha256 %s, want %s", rec.HAProxySHA256, o.SHA256)
+	}
+	if f := strings.Fields(o.Guard); o.Guard != "" && (len(f) < 3 || f[1] != rec.HAProxySHA256) {
+		return nil, fmt.Errorf("guard verdict %q is not for haproxy sha256 %s", o.Guard, rec.HAProxySHA256)
+	}
 	seed := m.Seed
 	if o.Seed != nil {
 		seed = *o.Seed
@@ -114,6 +128,7 @@ func Run(ctx context.Context, o Options) (*Report, error) {
 
 	r := &Report{Schema: ReportSchema, StartedAt: started.UTC(), RunDir: runDir}
 	r.Identity = identity(ctx, o, m, rec, seed)
+	r.Identity.HAProxy.Guard = o.Guard
 	r.Identity.TempRoot = tmpRoot
 	if o.Filter != nil {
 		r.Identity.Filter = o.Filter.String()
@@ -126,6 +141,7 @@ func Run(ctx context.Context, o Options) (*Report, error) {
 		pkgs: map[string]*pkgRun{},
 	}
 	env := childEnv(o.HAProxy, rec.HAProxyVersion, dirs["lab-runs"], dirs["records"], seed, runID)
+	env = append(env, labtest.EnvHAProxySHA256+"="+rec.HAProxySHA256)
 	for i, p := range m.Packages {
 		var tests []string
 		for _, s := range m.Scenarios {

@@ -8,12 +8,17 @@
 //	                     (tests needing HAProxy skip when unset)
 //	HTA_HAPROXY_VERSION  optional version prefix the binary must report,
 //	                     e.g. "3.4.6"; guards against testing the wrong build
+//	HTA_HAPROXY_SHA256   optional SHA-256 the binary must have; the
+//	                     upstream matrix sets it to the digest that
+//	                     scripts/verify-haproxy.sh accepted, so no other
+//	                     binary can run under that build's results
 //	HTA_LAB_RECORD_DIR   optional directory receiving one JSON run record
 //	                     per started lab
 package labtest
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -26,6 +31,7 @@ import (
 const (
 	EnvHAProxy        = "HTA_HAPROXY"
 	EnvHAProxyVersion = "HTA_HAPROXY_VERSION"
+	EnvHAProxySHA256  = "HTA_HAPROXY_SHA256"
 	EnvRecordDir      = "HTA_LAB_RECORD_DIR"
 )
 
@@ -93,12 +99,8 @@ func StartCustom(tb testing.TB, opts lab.CustomOptions) *lab.Custom {
 func checkRecord(tb testing.TB, rec lab.RunRecord) {
 	tb.Helper()
 	tb.Logf("lab run: %s", rec.Summary())
-	if want := os.Getenv(EnvHAProxyVersion); want != "" &&
-		rec.HAProxyVersion != want && !strings.HasPrefix(rec.HAProxyVersion, want+"-") {
-		tb.Fatalf("haproxy reports version %s, %s wants %s", rec.HAProxyVersion, EnvHAProxyVersion, want)
-	}
-	if built := rec.BuildInfoSHA256(); built != "" && built != rec.HAProxySHA256 {
-		tb.Fatalf("haproxy sha256 %s differs from build-info.txt %s", rec.HAProxySHA256, built)
+	if err := CheckBinary(rec); err != nil {
+		tb.Fatal(err)
 	}
 	if dir := os.Getenv(EnvRecordDir); dir != "" {
 		path, err := rec.Write(dir, tb.Name())
@@ -107,6 +109,25 @@ func checkRecord(tb testing.TB, rec lab.RunRecord) {
 		}
 		tb.Logf("run record: %s", path)
 	}
+}
+
+// CheckBinary applies the binary checks Start and StartCustom make to a
+// lab started some other way: the version HTA_HAPROXY_VERSION expects, the
+// digest HTA_HAPROXY_SHA256 requires, and agreement with the binary's
+// build-info.txt. It returns the first mismatch, so that a caller owning
+// the lab's teardown can close it before failing.
+func CheckBinary(rec lab.RunRecord) error {
+	if want := os.Getenv(EnvHAProxyVersion); want != "" &&
+		rec.HAProxyVersion != want && !strings.HasPrefix(rec.HAProxyVersion, want+"-") {
+		return fmt.Errorf("haproxy reports version %s, %s wants %s", rec.HAProxyVersion, EnvHAProxyVersion, want)
+	}
+	if want := os.Getenv(EnvHAProxySHA256); want != "" && rec.HAProxySHA256 != want {
+		return fmt.Errorf("haproxy sha256 %s, %s wants %s", rec.HAProxySHA256, EnvHAProxySHA256, want)
+	}
+	if built := rec.BuildInfoSHA256(); built != "" && built != rec.HAProxySHA256 {
+		return fmt.Errorf("haproxy sha256 %s differs from build-info.txt %s", rec.HAProxySHA256, built)
+	}
+	return nil
 }
 
 // PeerTLS returns the lab's mutual TLS configuration for a credential

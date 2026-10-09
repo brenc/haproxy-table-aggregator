@@ -1,0 +1,214 @@
+# Continuous integration and the upstream compatibility matrix
+# (docs/plans/17-compatibility-ci.md). Every command runs through
+# scripts/ci/run.sh in the digest-pinned reference image, so a contributor
+# reproduces any job locally with the same command. Every action is pinned
+# by full commit SHA. The workflow needs no secrets and only read access.
+#
+# Every push and pull request: make check, make fuzz-smoke, the pinned
+# HAProxy builds (cached by their pins, verified by the guard), and the
+# compatibility suite for each pinned release. The full lab suite and the
+# failure qualification are heavy and run only on manual dispatch and on
+# the weekly schedule.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+# One group per event and ref, so a push never cancels a scheduled or
+# dispatched heavy run (or the reverse); only a newer commit on the same
+# pull request cancels its predecessor.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  HTA_CI_IMAGE_DIR: artifacts/ci/image
+  HTA_CI_CACHE: /home/runner/.cache/hta-ci
+
+jobs:
+  check:
+    name: make check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: artifacts/ci/image
+          key: ci-image-${{ hashFiles('scripts/ci/Dockerfile') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/.cache/hta-ci
+          key: ci-home-check-${{ hashFiles('scripts/ci/Dockerfile', 'go.mod', 'go.sum', 'tools/*.mod', 'tools/*.sum', 'bun.lock') }}
+      - run: scripts/ci/run.sh make check
+
+  fuzz-smoke:
+    name: make fuzz-smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: artifacts/ci/image
+          key: ci-image-${{ hashFiles('scripts/ci/Dockerfile') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/runner/.cache/hta-ci
+          key: ci-home-fuzz-${{ hashFiles('scripts/ci/Dockerfile', 'go.mod', 'go.sum') }}
+      - run: scripts/ci/run.sh make fuzz-smoke
+
+  # Builds both pinned releases once (or restores them from the cache keyed
+  # by every input of the build) and runs the guard, which in the
+  # reference image requires the pinned reference binary digests. A failed
+  # guard fails the job, so nothing unverified is ever saved to the cache.
+  haproxy:
+    name: pinned HAProxy builds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: artifacts/ci/image
+          key: ci-image-${{ hashFiles('scripts/ci/Dockerfile') }}
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            artifacts/ci/haproxy/3.4.6
+            artifacts/ci/haproxy/3.2.25
+          key: haproxy-${{ hashFiles('scripts/build-haproxy.sh', 'scripts/haproxy-pins.sh', 'scripts/ci/Dockerfile', 'go.mod') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: scripts/ci/run.sh make haproxy
+      - run: scripts/ci/run.sh make haproxy-verify
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: haproxy-provenance
+          path: |
+            artifacts/ci/haproxy/*/build-info.txt
+            artifacts/ci/haproxy/*/haproxy-vv.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  compat:
+    name: compatibility suite (HAProxy ${{ matrix.version }})
+    needs: haproxy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["3.4.6", "3.2.25"]
+    env:
+      VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: artifacts/ci/image
+          key: ci-image-${{ hashFiles('scripts/ci/Dockerfile') }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            artifacts/ci/haproxy/3.4.6
+            artifacts/ci/haproxy/3.2.25
+          key: haproxy-${{ hashFiles('scripts/build-haproxy.sh', 'scripts/haproxy-pins.sh', 'scripts/ci/Dockerfile', 'go.mod') }}
+          fail-on-cache-miss: true
+      - run: scripts/ci/run.sh make compat HAPROXY_VERSIONS="$VERSION"
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: compat-${{ matrix.version }}
+          path: artifacts/compat
+          if-no-files-found: warn
+          retention-days: 30
+
+  lab-test:
+    name: full lab suite (HAProxy ${{ matrix.version }})
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    needs: haproxy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["3.4.6", "3.2.25"]
+    env:
+      VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: artifacts/ci/image
+          key: ci-image-${{ hashFiles('scripts/ci/Dockerfile') }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            artifacts/ci/haproxy/3.4.6
+            artifacts/ci/haproxy/3.2.25
+          key: haproxy-${{ hashFiles('scripts/build-haproxy.sh', 'scripts/haproxy-pins.sh', 'scripts/ci/Dockerfile', 'go.mod') }}
+          fail-on-cache-miss: true
+      - run: scripts/ci/run.sh make lab-test HAPROXY_VERSIONS="$VERSION"
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: lab-runs-${{ matrix.version }}
+          path: artifacts/lab-runs
+          if-no-files-found: warn
+          retention-days: 30
+
+  qualify:
+    name: failure qualification (HAProxy ${{ matrix.version }})
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    needs: haproxy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["3.4.6", "3.2.25"]
+    env:
+      VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: artifacts/ci/image
+          key: ci-image-${{ hashFiles('scripts/ci/Dockerfile') }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            artifacts/ci/haproxy/3.4.6
+            artifacts/ci/haproxy/3.2.25
+          key: haproxy-${{ hashFiles('scripts/build-haproxy.sh', 'scripts/haproxy-pins.sh', 'scripts/ci/Dockerfile', 'go.mod') }}
+          fail-on-cache-miss: true
+      - run: scripts/ci/run.sh make qualify-pinned HAPROXY_VERSIONS="$VERSION"
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: qualify-${{ matrix.version }}
+          path: artifacts/qualify
+          if-no-files-found: warn
+          retention-days: 30

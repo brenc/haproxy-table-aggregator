@@ -19,7 +19,7 @@
 - [x] [14 — Resource bounds](14-resource-bounds.md)
 - [x] [15 — Operational visibility](15-observability.md)
 - [x] [16 — Failure qualification](16-failure-qualification.md)
-- [ ] [17 — Upstream compatibility and CI](17-compatibility-ci.md)
+- [x] [17 — Upstream compatibility and CI](17-compatibility-ci.md)
 - [ ] [18 — Load qualification](18-load-qualification.md)
 - [ ] [19 — Staging shadow preparation](19-staging-shadow.md)
 

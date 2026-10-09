@@ -166,6 +166,8 @@ type configParams struct {
 	SideLast bool
 	// ShmStats, when non-empty, is the shm-stats-file path.
 	ShmStats string
+	// Threads is the nbthread value; zero means 1.
+	Threads int
 }
 
 // The key expression is stored once in txn.lab_key and reused for tracking,
@@ -179,7 +181,7 @@ global
 {{- if or .AggName .SideBind}}
     localpeer {{.Node}}
 {{- end}}
-    nbthread 1
+    nbthread {{or .Threads 1}}
     maxconn 256
     zero-warning
     stats socket {{.Socket}} mode 600 level admin

@@ -7,6 +7,9 @@
 //
 // The binary comes only from $HTA_HAPROXY, as for the lab tests, and must
 // be an absolute path; without it htaqualify fails rather than skipping.
+// When $HTA_HAPROXY_SHA256 is set, any binary with another digest is
+// refused; $HTA_HAPROXY_GUARD, the guard's verdict for the binary, is
+// recorded in the report and summary.
 // Each run creates DIR/<UTC time>-haproxy-<version>/ holding report.json,
 // summary.txt, the test2json logs, the tests' records and configuration
 // copies, and the lab run records. -run selects scenarios by ID for
@@ -34,6 +37,10 @@ import (
 	"github.com/brenc/haproxy-table-aggregator/internal/lab/labtest"
 	"github.com/brenc/haproxy-table-aggregator/internal/qualify"
 )
+
+// EnvGuard carries scripts/verify-haproxy.sh's verdict line for the binary
+// from the Makefile's guarded targets into the report.
+const EnvGuard = "HTA_HAPROXY_GUARD"
 
 // errFailed marks a run that executed and found violations.
 var errFailed = errors.New("qualification failed")
@@ -68,7 +75,8 @@ func run(ctx context.Context, args []string, out, log io.Writer) error {
 		return fmt.Errorf("unexpected arguments: %q", fs.Args())
 	}
 	o := qualify.Options{
-		HAProxy: os.Getenv(labtest.EnvHAProxy), Go: *goCmd, KeepBinaries: *keep, Log: log,
+		HAProxy: os.Getenv(labtest.EnvHAProxy), SHA256: os.Getenv(labtest.EnvHAProxySHA256),
+		Guard: os.Getenv(EnvGuard), Go: *goCmd, KeepBinaries: *keep, Log: log,
 		Manifest: qualify.DefaultManifest, ManifestName: qualify.DefaultManifestName,
 	}
 	if *manifest != "" {

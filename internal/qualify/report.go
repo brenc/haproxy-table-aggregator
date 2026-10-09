@@ -66,6 +66,11 @@ type HAProxyIdentity struct {
 	Version   string `json:"version"`
 	VV        string `json:"vv"`
 	BuildInfo string `json:"build_info,omitempty"`
+	// Guard is the verdict line of scripts/verify-haproxy.sh for this
+	// binary ("<version> <sha256> <kind> (<dir>)", the kind saying
+	// whether it is the pinned reference build or a host build), or ""
+	// when the run did not come through the guarded matrix targets.
+	Guard string `json:"guard,omitempty"`
 }
 
 // Binary is a test binary the runner built and ran.
@@ -176,6 +181,11 @@ func (r *Report) WriteSummary(w io.Writer) error {
 		r.Identity.HAProxy.SHA256)
 	fmt.Fprintf(&b, "  commit %s%s, %s, race %v, seed %d, manifest sha256 %s\n", short(r.Identity.GitCommit), dirty,
 		r.Identity.GoVersion, r.Identity.Race, r.Identity.Seed, short(r.Identity.ManifestSHA256))
+	if g := r.Identity.HAProxy.Guard; g != "" {
+		fmt.Fprintf(&b, "  guard: %s\n", g)
+	} else {
+		fmt.Fprintln(&b, "  guard: none (not run through scripts/verify-haproxy.sh; not an upstream-matrix result)")
+	}
 	fmt.Fprintln(&b, "acceptance:")
 	for _, a := range r.Acceptance {
 		mark := "pass"

@@ -1,0 +1,434 @@
+{
+  "version": 1,
+  "seed": 17,
+  "race": false,
+  "packages": [
+    {
+      "path": "./internal/lab",
+      "timeout": "5m"
+    },
+    {
+      "path": "./internal/peerwire",
+      "timeout": "5m"
+    },
+    {
+      "path": "./internal/peermsg",
+      "timeout": "5m"
+    },
+    {
+      "path": "./internal/sources",
+      "timeout": "10m"
+    },
+    {
+      "path": "./cmd/htad",
+      "timeout": "15m"
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "lab-two-node",
+      "package": "./internal/lab",
+      "test": "TestTwoNodeIndependentCounts",
+      "live": true,
+      "covers": [
+        "plaintext-loopback",
+        "stock-config"
+      ],
+      "description": "two stock nodes count 10 and 20 requests independently (the lab smoke)"
+    },
+    {
+      "id": "lab-key-cases",
+      "package": "./internal/lab",
+      "test": "TestLabKeyCases",
+      "live": true,
+      "covers": [
+        "plaintext-loopback",
+        "stock-config"
+      ],
+      "description": "IPv4 /32 and IPv6 /64 key masking on the lab listener"
+    },
+    {
+      "id": "lab-production-masking",
+      "package": "./internal/lab",
+      "test": "TestProductionMasking",
+      "live": true,
+      "covers": [
+        "plaintext-loopback",
+        "stock-config"
+      ],
+      "description": "production-style listener keys from the source address with src,ipmask(32,64)"
+    },
+    {
+      "id": "lab-proxy-protocol-masking",
+      "package": "./internal/lab",
+      "test": "TestProxyProtocolMasking",
+      "live": true,
+      "covers": [
+        "plaintext-loopback",
+        "stock-config"
+      ],
+      "description": "PROXY protocol source addresses masked the same way"
+    },
+    {
+      "id": "peerwire-capture",
+      "package": "./internal/peerwire",
+      "test": "TestLiveCapture",
+      "live": true,
+      "covers": [
+        "plaintext-loopback",
+        "wire-format"
+      ],
+      "description": "fresh peers-protocol exchanges with the stock binary pass the committed-fixture framing checks"
+    },
+    {
+      "id": "peermsg-table-capture",
+      "package": "./internal/peermsg",
+      "test": "TestLiveTableCapture",
+      "live": true,
+      "covers": [
+        "plaintext-loopback",
+        "wire-format"
+      ],
+      "description": "fresh table definition and entry messages decode as the committed fixtures do"
+    },
+    {
+      "id": "sources-sessions",
+      "package": "./internal/sources",
+      "test": "TestLiveSessions",
+      "live": true,
+      "covers": [
+        "plaintext-loopback",
+        "peer-sessions"
+      ],
+      "description": "both connection directions with stock nodes: sessions, resync, input events and acknowledgements, heartbeat-only quiet sessions, one logical source across reconnects"
+    },
+    {
+      "id": "sources-snapshots",
+      "package": "./internal/sources",
+      "test": "TestLiveSnapshots",
+      "live": true,
+      "covers": [
+        "plaintext-loopback",
+        "peer-sessions"
+      ],
+      "description": "separate per-source snapshots; the roster is ready only once both sources synchronized; a resync's replayed output is never admitted as input"
+    },
+    {
+      "id": "sources-counter-totals",
+      "package": "./internal/sources",
+      "test": "TestLiveCounterTotals",
+      "live": true,
+      "covers": [
+        "plaintext-loopback",
+        "aggregation"
+      ],
+      "description": "aggregate totals equal the requests the nodes counted"
+    },
+    {
+      "id": "sources-rates",
+      "package": "./internal/sources",
+      "test": "TestLiveRates",
+      "live": true,
+      "covers": [
+        "plaintext-loopback",
+        "aggregation"
+      ],
+      "description": "evaluated rates match the nodes' native http_req_rate"
+    },
+    {
+      "id": "sources-output",
+      "package": "./internal/sources",
+      "test": "TestLiveOutput",
+      "live": true,
+      "covers": [
+        "plaintext-loopback",
+        "publication"
+      ],
+      "description": "published output and metadata tables reach every node"
+    },
+    {
+      "id": "freshness-lease",
+      "package": "./internal/sources",
+      "test": "TestLiveFreshnessLease",
+      "live": true,
+      "covers": [
+        "plaintext-loopback",
+        "publication"
+      ],
+      "description": "authority only from a live lease: no lease, unpublished keys, and expired or revoked leases select local protection",
+      "measurements": [
+        {
+          "name": "authority_end_after_last_publication",
+          "unit": "ms",
+          "max": 2000,
+          "bound": "contract: authority expires locally within 2 s of publication stopping",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "enforcement",
+      "package": "./cmd/htad",
+      "test": "TestLiveEnforcement",
+      "live": true,
+      "covers": [
+        "plaintext-loopback",
+        "enforcement"
+      ],
+      "description": "complete daemon: local and aggregate limits enforced by stock ACLs, decay in silence"
+    },
+    {
+      "id": "local-protection",
+      "package": "./cmd/htad",
+      "test": "TestLiveLocalProtection",
+      "live": true,
+      "covers": [
+        "plaintext-loopback",
+        "enforcement"
+      ],
+      "description": "local limits enforced before any global update, with a required source missing, and with the daemon gone",
+      "measurements": [
+        {
+          "name": "revocation_after_shutdown",
+          "unit": "ms",
+          "max": 100,
+          "bound": "regression guard: a graceful stop revokes at once",
+          "count": 2
+        }
+      ]
+    },
+    {
+      "id": "tls-smoke",
+      "package": "./cmd/htad",
+      "test": "TestLiveTLSSmoke",
+      "live": true,
+      "covers": [
+        "mtls"
+      ],
+      "description": "complete daemon over mutual TLS in both connection directions: exact input counts, output and lease enforce, heartbeats, reconnect and resync"
+    },
+    {
+      "id": "tls-rejection",
+      "package": "./cmd/htad",
+      "test": "TestLiveTLSRejection",
+      "live": true,
+      "covers": [
+        "mtls"
+      ],
+      "description": "the daemon refuses a trusted certificate claiming another source, an untrusted CA, and an expired certificate in both directions"
+    },
+    {
+      "id": "tls-haproxy-rejects",
+      "package": "./cmd/htad",
+      "test": "TestLiveTLSHAProxyRejects",
+      "live": true,
+      "covers": [
+        "mtls"
+      ],
+      "description": "stock HAProxy's side of the policy: peers bind requires TLS with a trusted client certificate; untrusted and wrong-name daemons refused"
+    },
+    {
+      "id": "tls-replacement",
+      "package": "./cmd/htad",
+      "test": "TestLiveTLSReplacement",
+      "live": true,
+      "covers": [
+        "mtls"
+      ],
+      "description": "certificate replacement: node certificate through a stock reload whose handover also runs over TLS, daemon certificate through a restart and full resync"
+    },
+    {
+      "id": "reload-threads",
+      "package": "./cmd/htad",
+      "test": "TestLiveReloadThreads",
+      "live": true,
+      "covers": [
+        "multithreaded-reload",
+        "reload"
+      ],
+      "description": "bounded multithreaded reload smoke: nbthread 4 nodes reloaded one at a time and together under traffic; continuity, never summed, freshness",
+      "measurements": [
+        {
+          "name": "double_count_violations",
+          "unit": "count",
+          "max": 0,
+          "bound": "invariant: no replay or reload counts a contribution twice",
+          "count": 1,
+          "min": 0
+        },
+        {
+          "name": "aggregate_decision_after_lease",
+          "unit": "ms",
+          "max": 2000,
+          "bound": "contract: authority expires locally within 2 s of publication stopping",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "reload-continuity",
+      "package": "./cmd/htad",
+      "test": "TestLiveReloadContinuity",
+      "live": true,
+      "covers": [
+        "reload"
+      ],
+      "description": "single-section reload continuity: one, repeated, and simultaneous reloads under traffic",
+      "measurements": [
+        {
+          "name": "double_count_violations",
+          "unit": "count",
+          "max": 0,
+          "bound": "invariant: no replay or reload counts a contribution twice",
+          "count": 1,
+          "min": 0
+        },
+        {
+          "name": "aggregate_decision_after_lease",
+          "unit": "ms",
+          "max": 2000,
+          "bound": "contract: authority expires locally within 2 s of publication stopping",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "reload-shared-clock",
+      "package": "./cmd/htad",
+      "test": "TestLiveReloadSharedClock",
+      "live": true,
+      "covers": [
+        "reload"
+      ],
+      "description": "3.4 shm-stats-file shared rate clock across a reload",
+      "versions": [
+        "3.4"
+      ],
+      "measurements": [
+        {
+          "name": "double_count_violations",
+          "unit": "count",
+          "max": 0,
+          "bound": "invariant: no replay or reload counts a contribution twice",
+          "count": 1,
+          "min": 0
+        },
+        {
+          "name": "aggregate_decision_after_lease",
+          "unit": "ms",
+          "max": 2000,
+          "bound": "contract: authority expires locally within 2 s of publication stopping",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "known-defect-u1-reproduction",
+      "package": "./internal/lab",
+      "test": "TestLiveReloadPeersSections",
+      "live": true,
+      "covers": [
+        "known-defect-u1"
+      ],
+      "description": "minimal reproduction of upstream defect U1: a reload hands over only the first-declared peers section; passes while the defect reproduces as documented"
+    },
+    {
+      "id": "known-defect-u1-daemon",
+      "package": "./cmd/htad",
+      "test": "TestLiveReloadSidePeers",
+      "live": true,
+      "covers": [
+        "known-defect-u1"
+      ],
+      "description": "U1 seen by the daemon: lost history reported and authority revoked when its section is not first; kept when it is",
+      "measurements": [
+        {
+          "name": "double_count_violations",
+          "unit": "count",
+          "max": 0,
+          "bound": "invariant: no replay or reload counts a contribution twice",
+          "count": 2,
+          "min": 0
+        },
+        {
+          "name": "aggregate_decision_after_lease",
+          "unit": "ms",
+          "max": 2000,
+          "bound": "contract: authority expires locally within 2 s of publication stopping",
+          "count": 2
+        }
+      ]
+    }
+  ],
+  "coverage": [
+    "plaintext-loopback",
+    "stock-config",
+    "wire-format",
+    "peer-sessions",
+    "aggregation",
+    "publication",
+    "enforcement",
+    "mtls",
+    "reload",
+    "multithreaded-reload",
+    "known-defect-u1"
+  ],
+  "acceptance": [
+    {
+      "id": "C1",
+      "text": "Plaintext loopback contract: stock configuration, wire format, sessions, aggregation, publication, and enforcement.",
+      "scenarios": [
+        "lab-two-node",
+        "lab-key-cases",
+        "lab-production-masking",
+        "lab-proxy-protocol-masking",
+        "peerwire-capture",
+        "peermsg-table-capture",
+        "sources-sessions",
+        "sources-snapshots",
+        "sources-counter-totals",
+        "sources-rates",
+        "sources-output",
+        "freshness-lease",
+        "enforcement",
+        "local-protection"
+      ]
+    },
+    {
+      "id": "C2",
+      "text": "Required mutual TLS peer path.",
+      "scenarios": [
+        "tls-smoke",
+        "tls-rejection",
+        "tls-haproxy-rejects",
+        "tls-replacement"
+      ]
+    },
+    {
+      "id": "C3",
+      "text": "Bounded multithreaded reload smoke and single-section reload continuity.",
+      "scenarios": [
+        "reload-threads",
+        "reload-continuity",
+        "reload-shared-clock"
+      ]
+    },
+    {
+      "id": "C4",
+      "text": "Known upstream defect U1 reproduces exactly as documented (not a support claim: multi-section reload continuity is unsupported).",
+      "scenarios": [
+        "known-defect-u1-reproduction",
+        "known-defect-u1-daemon"
+      ]
+    },
+    {
+      "id": "C5",
+      "text": "Every lab ran the guarded binary, nothing was skipped, nothing was left behind.",
+      "checks": [
+        "verdicts",
+        "identity",
+        "cleanup"
+      ]
+    }
+  ]
+}

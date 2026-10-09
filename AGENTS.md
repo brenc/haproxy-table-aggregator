@@ -23,7 +23,7 @@ the phase `complete`.
 
 | Command                  | Purpose                                                              |
 | ------------------------ | -------------------------------------------------------------------- |
-| `make check`             | Required gate: format, tidy, lint, race tests, vuln scan             |
+| `make check`             | Required gate: format, tidy, lint, workflow lint, race tests, vulns  |
 | `make fmt`               | Apply gofumpt, goimports, and dprint (Markdown)                      |
 | `make test`              | Unit tests without the race detector                                 |
 | `make fuzz-smoke`        | Fuzz each target `FUZZTIME` (10s), minimize `FUZZMINIMIZETIME` (1s)  |
@@ -32,6 +32,10 @@ the phase `complete`.
 | `make lab`               | Run the two-node lab until Ctrl-C                                    |
 | `make lab-test`          | Lab integration tests against each pinned build                      |
 | `make peerwire-captures` | Regenerate peers-protocol capture fixtures from each pinned build    |
+| `make haproxy-verify`    | Guard: refuse any binary that is not a stock pinned build            |
+| `make compat`            | Upstream compatibility suite per pinned build (reports in artifacts) |
+| `make qualify-pinned`    | Failure qualification against each pinned build                      |
+| `scripts/ci/run.sh CMD`  | Run CMD in the pinned CI image, exactly as CI does (needs Docker)    |
 
 Lab targets take any stock binary via `HAPROXY_BIN=/path/to/haproxy`; lab
 tests read `HTA_HAPROXY` (absolute path) and skip without it, so `make check`

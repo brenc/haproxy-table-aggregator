@@ -114,7 +114,15 @@ type Options struct {
 	// 1k entries), so that a test can fill it and make HAProxy evict
 	// its least recently used entries.
 	LabTableSize int
+	// Threads is every node's nbthread, 1 to MaxThreads. Zero means 1,
+	// the default for every other lab test, which keeps their timing
+	// and per-request ordering independent of thread scheduling.
+	Threads int
 }
+
+// MaxThreads bounds Options.Threads: enough to exercise HAProxy's
+// multithreaded peers and stick-table paths on a small CI runner.
+const MaxThreads = 16
 
 // Aggregator describes the aggregator peer the lab nodes are configured
 // with. Each node's own peer name is its node name.
@@ -268,6 +276,9 @@ func Start(ctx context.Context, opts Options) (_ *Lab, err error) {
 	}
 	if opts.Period < time.Second || opts.Period%time.Millisecond != 0 {
 		return nil, fmt.Errorf("lab: period %v must be whole milliseconds and at least 1s", opts.Period)
+	}
+	if opts.Threads < 0 || opts.Threads > MaxThreads {
+		return nil, fmt.Errorf("lab: %d threads, want 0 to %d", opts.Threads, MaxThreads)
 	}
 	nodes := opts.Nodes
 	if len(nodes) == 0 {
@@ -560,6 +571,7 @@ func (l *Lab) startNode(ctx context.Context, haproxy, name string, opts Options,
 		SideLast:     opts.SideLast,
 		SideTable:    SideTable,
 		ShmStats:     shm,
+		Threads:      opts.Threads,
 	})
 	if err != nil {
 		return nil, err

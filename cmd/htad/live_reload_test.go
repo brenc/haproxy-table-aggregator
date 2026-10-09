@@ -793,10 +793,47 @@ func TestLiveReloadSharedClock(t *testing.T) {
 	testReloadContinuity(t, lab.Options{ShmStatsFile: true})
 }
 
+// reloadThreads is the nbthread of TestLiveReloadThreads' nodes.
+const reloadThreads = 4
+
+// TestLiveReloadThreads is the bounded multithreaded reload smoke of
+// docs/plans/17-compatibility-ci.md: TestLiveReloadContinuity's
+// one-node and both-nodes-at-once steps, with every node running
+// reloadThreads threads (every other lab test runs one), so that
+// peers sessions, the stick-table updates they carry, and the reload
+// handover run on HAProxy's multithreaded paths. The same continuity,
+// never-summed, and freshness checks apply, and both the old and the
+// new worker must report the configured thread count.
+func TestLiveReloadThreads(t *testing.T) {
+	testReloadContinuity(t, lab.Options{Threads: reloadThreads})
+}
+
+// checkThreads fails unless n's current worker runs want threads.
+func checkThreads(t *testing.T, n *lab.Node, want int) {
+	t.Helper()
+	info, err := n.Runtime(t.Context(), "show info")
+	if err != nil {
+		t.Fatalf("node %s: show info: %v", n.Name, err)
+	}
+	for line := range strings.Lines(info) {
+		if v, ok := strings.CutPrefix(line, "Nbthread: "); ok {
+			if got := strings.TrimSpace(v); got != strconv.Itoa(want) {
+				t.Fatalf("node %s worker %d runs %s threads, want %d", n.Name, n.WorkerPID(), got, want)
+			}
+			return
+		}
+	}
+	t.Fatalf("node %s: show info has no Nbthread line", n.Name)
+}
+
 func testReloadContinuity(t *testing.T, opts lab.Options) {
 	log := &applyLog{}
 	e := startReloadE2E(t, hooks{applied: log.applied}, opts)
 	e.waitLeased()
+	threads := max(opts.Threads, 1)
+	for _, n := range e.nodes {
+		checkThreads(t, n, threads)
+	}
 	sa := e.startStream(e.a, "2001:db8:1a::1")
 	sb := e.startStream(e.b, "2001:db8:1b::1")
 	defer sa.end()
@@ -813,8 +850,15 @@ func testReloadContinuity(t *testing.T, opts lab.Options) {
 		{"repeated", []*lab.Node{e.a}, []time.Duration{time.Second, time.Second, 200 * time.Millisecond}},
 		{"both nodes at once", []*lab.Node{e.a, e.b}, nil},
 	}
-	if opts.ShmStatsFile {
+	switch {
+	case opts.ShmStatsFile:
 		steps = steps[:1]
+	case opts.Threads > 1:
+		steps = []struct {
+			name    string
+			nodes   []*lab.Node
+			spacing []time.Duration
+		}{steps[0], steps[2]}
 	}
 	for i, st := range steps {
 		fa := fixtures(t, e.a, 0xa000, 100, 10*i)
@@ -852,11 +896,19 @@ func testReloadContinuity(t *testing.T, opts lab.Options) {
 		for _, n := range st.nodes {
 			streamOf[n.Name].settled(settled)
 		}
+		for _, n := range st.nodes {
+			checkThreads(t, n, threads)
+		}
 		e.checkFixtures(st.name, e.a, fa, da)
 		e.checkFixtures(st.name, e.b, fb, db)
 		e.checkTotals(st.name, sa, sb)
 		for _, src := range []string{"a", "b"} {
 			e.checkLoss(st.name, r0[src], streamOf[src], firstBoundary[src])
+			if r, _ := e.d.snap.Source(src); r.Loss.Absent != r0[src].Loss.Absent {
+				for _, line := range log.absentFromLastTeach(src, lab.LabTable, streamOf[src].k) {
+					t.Logf("%s: source %s: %s", st.name, src, line)
+				}
+			}
 		}
 		for j, s := range []*stream{sa, sb} {
 			en, _ := tableEntry(t, s.n, lab.LabTable, s.k)
@@ -1333,4 +1385,77 @@ func maxTime(a, b time.Time) time.Time {
 		return a
 	}
 	return b
+}
+
+// absentFromLastTeach diagnoses an entry reported absent after a reload:
+// for source's last session, it names every key of table that the
+// previous session reported but the last session's finished resync reply
+// did not cover (no update for it before the reply), with when it first
+// arrived in the last session relative to that reply, and how (timed
+// teach record or live push). traffic marks the stream's key.
+func (l *applyLog) absentFromLastTeach(source, table string, traffic peermsg.Key) []string {
+	type seen struct {
+		at    time.Time
+		timed bool
+		id    peermsg.UpdateID
+	}
+	evs := l.snapshot()
+	var last uint64
+	for _, a := range evs {
+		if a.ev.Source == source && a.ev.Session > last {
+			last = a.ev.Session
+		}
+	}
+	prev := map[peermsg.Key]seen{}
+	cur := map[peermsg.Key]seen{}
+	var finished time.Time
+	var curUp time.Time
+	for _, a := range evs {
+		if a.ev.Source != source {
+			continue
+		}
+		switch b := a.ev.Body.(type) {
+		case peersession.SessionUp:
+			if a.ev.Session == last {
+				curUp = a.at
+			}
+		case peersession.EntryUpdated:
+			if b.Table != table {
+				continue
+			}
+			v := seen{a.at, b.Update.Timed, b.Update.ID}
+			switch {
+			case a.ev.Session < last:
+				prev[b.Update.Key] = v
+			case a.ev.Session == last:
+				if _, ok := cur[b.Update.Key]; !ok {
+					cur[b.Update.Key] = v
+				}
+			}
+		case peersession.SyncFinished:
+			if a.ev.Session == last && !b.Partial && finished.IsZero() {
+				finished = a.at
+			}
+		}
+	}
+	out := []string{fmt.Sprintf("session %d up at %s, finished reply %v after it; %d keys reported before, "+
+		"%d in the last session", last, curUp.Format("15:04:05.000"), finished.Sub(curUp), len(prev), len(cur))}
+	for k, p := range prev {
+		c, ok := cur[k]
+		if ok && (finished.IsZero() || !c.at.After(finished)) {
+			continue
+		}
+		what := "fixture"
+		if k == traffic {
+			what = "traffic key"
+		}
+		arrival := "never in the last session"
+		if ok {
+			arrival = fmt.Sprintf("first in the last session %v after its finished reply (timed %v, update %d)",
+				c.at.Sub(finished), c.timed, c.id)
+		}
+		out = append(out, fmt.Sprintf("%s %v not covered by the finished reply (last reported in session < %d "+
+			"at %s, update %d); %s", what, k, last, p.at.Format("15:04:05.000"), p.id, arrival))
+	}
+	return out
 }
